@@ -1,6 +1,7 @@
 package fpkgen
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -188,5 +189,38 @@ func TestExtractFirstPortChoosesBindingDeterministically(t *testing.T) {
 
 	if got := extractFirstPort(container); got != "18080" {
 		t.Errorf("extractFirstPort() = %q, want deterministic lowest host port", got)
+	}
+}
+
+func TestGenerateLegacySingleEntryPackage(t *testing.T) {
+	engine, err := NewTemplateEngine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	generator := Generator{templateEngine: engine}
+	dir := filepath.Join(t.TempDir(), "app")
+	config := &AppConfig{AppName: "watchcow.music-dl", Port: "8080", Path: "/music", AllUsers: true}
+	if err := generator.GenerateFromConfig(config, dir); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "app/ui/config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ui UIConfig
+	if err := json.Unmarshal(raw, &ui); err != nil {
+		t.Fatal(err)
+	}
+	entry := ui.URL["watchcow.music-dl.main"]
+	if entry == nil || entry.Port != "8080" || entry.URL != "/music" || !entry.AllUsers {
+		t.Fatalf("unexpected generated entry: %+v", entry)
+	}
+	for _, name := range []string{"ICON.PNG", "ICON_256.PNG",
+		"app/ui/" + strings.ReplaceAll(entry.Icon, "{0}", "64"),
+		"app/ui/" + strings.ReplaceAll(entry.Icon, "{0}", "256"),
+	} {
+		if info, err := os.Stat(filepath.Join(dir, name)); err != nil || info.Size() == 0 {
+			t.Errorf("missing or empty package icon %s", name)
+		}
 	}
 }

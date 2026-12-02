@@ -58,6 +58,32 @@ func TestInstallLocalFallsBackToVolumeOneWithoutDefaultVolume(t *testing.T) {
 	}
 }
 
+func TestInstallLocalReportsCLIFailures(t *testing.T) {
+	for _, tt := range []struct {
+		name, stdout, stderr, exit, wantError string
+	}{
+		{"error on stdout with exit zero", "[Error]Install Failed. invalid entry name", "", "0", "[Error]Install Failed. invalid entry name"},
+		{"error on stderr with exit zero", "preparing", "Install Failed. missing icon", "0", "Install Failed. missing icon"},
+		{"nonzero exit", "", "unable to install package", "1", "unable to install package"},
+		{"successful install with unrelated output", "[Error] optional icon lookup failed", "Install completed", "0", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			installer, appDir, _ := newFakeAppcenterCLI(t, "2", "0")
+			t.Setenv("INSTALL_STDOUT", tt.stdout)
+			t.Setenv("INSTALL_STDERR", tt.stderr)
+			t.Setenv("INSTALL_EXIT", tt.exit)
+			err := installer.InstallLocal(appDir, nil)
+			if tt.wantError == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Errorf("InstallLocal() error = %v, want original message %q", err, tt.wantError)
+			}
+		})
+	}
+}
+
 func TestStartAppSkipsStartWhenAppcenterStatusIsStarting(t *testing.T) {
 	installer, _, logPath := newFakeAppcenterCLI(t, "2", "0")
 	t.Setenv("APP_STATUS_OUTPUT", "starting\n")
@@ -203,7 +229,9 @@ if [ "$1" = "default-volume" ]; then
   exit "$DEFAULT_VOLUME_EXIT"
 fi
 if [ "$1" = "install-local" ]; then
-  exit 0
+  printf '%s\n' "$INSTALL_STDOUT"
+  printf '%s\n' "$INSTALL_STDERR" >&2
+  exit "$INSTALL_EXIT"
 fi
 if [ "$1" = "status" ]; then
   printf '%s\n' "$APP_STATUS_OUTPUT"
@@ -230,6 +258,9 @@ exit 1
 	}
 
 	t.Setenv("COMMAND_LOG", logPath)
+	t.Setenv("INSTALL_STDOUT", "")
+	t.Setenv("INSTALL_STDERR", "")
+	t.Setenv("INSTALL_EXIT", "0")
 	t.Setenv("DEFAULT_VOLUME_OUTPUT", defaultVolumeOutput)
 	t.Setenv("DEFAULT_VOLUME_EXIT", defaultVolumeExit)
 	t.Setenv("APP_STATUS_OUTPUT", "running")

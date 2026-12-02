@@ -382,9 +382,9 @@ func TestGenerateUIConfigJSON(t *testing.T) {
 	}
 
 	// Check default entry
-	defaultEntry, ok := result.URL["watchcow.testapp"]
+	defaultEntry, ok := result.URL["watchcow.testapp.main"]
 	if !ok {
-		t.Error("default entry 'watchcow.testapp' not found in JSON")
+		t.Error("default entry 'watchcow.testapp.main' not found in JSON")
 	} else {
 		if defaultEntry.Title != "Test App" {
 			t.Errorf("default entry title: expected 'Test App', got %q", defaultEntry.Title)
@@ -438,8 +438,8 @@ func TestTemplateData_DefaultLaunchEntry(t *testing.T) {
 		},
 	}
 	data1 := NewTemplateData(config1)
-	if data1.DefaultLaunchEntry != "watchcow.app1" {
-		t.Errorf("with default entry, DefaultLaunchEntry should be 'watchcow.app1', got %q", data1.DefaultLaunchEntry)
+	if data1.DefaultLaunchEntry != "watchcow.app1.main" {
+		t.Errorf("with default entry, DefaultLaunchEntry should be 'watchcow.app1.main', got %q", data1.DefaultLaunchEntry)
 	}
 	if data1.Port != "8080" {
 		t.Errorf("manifest port should match unnamed launch entry, got %q", data1.Port)
@@ -453,7 +453,7 @@ func TestTemplateData_DefaultLaunchEntry(t *testing.T) {
 			{Name: "", Title: "Main", Port: "8080"},
 		},
 	}
-	if got := NewTemplateData(config1b).DefaultLaunchEntry; got != "watchcow.app1b" {
+	if got := NewTemplateData(config1b).DefaultLaunchEntry; got != "watchcow.app1b.main" {
 		t.Errorf("unnamed entry should be preferred, got %q", got)
 	}
 
@@ -513,6 +513,35 @@ func TestTemplateData_DefaultLaunchEntry(t *testing.T) {
 	}
 }
 
+func TestUnnamedEntryAvoidsNamedDesktopIDs(t *testing.T) {
+	data := NewTemplateData(&AppConfig{
+		AppName: "watchcow.app",
+		Entries: []Entry{
+			{Name: "main2", Port: "8082"},
+			{Port: "8080"},
+			{Name: "main", Port: "8081"},
+		},
+	})
+	if data.DefaultLaunchEntry != "watchcow.app.main3" {
+		t.Fatalf("default launch entry = %q", data.DefaultLaunchEntry)
+	}
+	raw, err := GenerateUIConfigJSON(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config UIConfig
+	if err := json.Unmarshal(raw, &config); err != nil {
+		t.Fatal(err)
+	}
+	for id, port := range map[string]string{
+		"watchcow.app.main": "8081", "watchcow.app.main2": "8082", "watchcow.app.main3": "8080",
+	} {
+		if entry := config.URL[id]; entry == nil || entry.Port != port {
+			t.Errorf("desktop entry %s = %+v, want port %s", id, entry, port)
+		}
+	}
+}
+
 func TestManifestServicePortFollowsLaunchEntry(t *testing.T) {
 	engine, err := NewTemplateEngine()
 	if err != nil {
@@ -528,7 +557,7 @@ func TestManifestServicePortFollowsLaunchEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("render normal manifest: %v", err)
 	}
-	if !strings.Contains(string(manifest), "desktop_applaunchname=watchcow.normal\nservice_port=8080\n") {
+	if !strings.Contains(string(manifest), "desktop_applaunchname=watchcow.normal.main\nservice_port=8080\n") {
 		t.Errorf("normal manifest does not align launch entry and service port:\n%s", manifest)
 	}
 
@@ -856,9 +885,9 @@ func TestGenerateUIConfigJSON_Redirect(t *testing.T) {
 		t.Fatalf("failed to parse generated JSON: %v", err)
 	}
 
-	entry, ok := result.URL["watchcow.testapp"]
+	entry, ok := result.URL["watchcow.testapp.main"]
 	if !ok {
-		t.Fatal("entry 'watchcow.testapp' not found in JSON")
+		t.Fatal("entry 'watchcow.testapp.main' not found in JSON")
 	}
 
 	// Port should not be present in redirect mode (omitempty)
@@ -904,7 +933,7 @@ func TestGenerateUIConfigJSON_RedirectWithRootPath(t *testing.T) {
 		t.Fatalf("failed to parse generated JSON: %v", err)
 	}
 
-	entry := result.URL["watchcow.app"]
+	entry := result.URL["watchcow.app.main"]
 
 	// URL should be CGI path with appname and entry (no trailing path for root)
 	// Format: /cgi/ThirdParty/<appname>/index.cgi/redirect/<appname>/<entry>
@@ -930,7 +959,7 @@ func TestGenerateUIConfigJSON_NormalizesRedirectPath(t *testing.T) {
 	if err := json.Unmarshal(jsonBytes, &config); err != nil {
 		t.Fatalf("json.Unmarshal() error = %v", err)
 	}
-	if got := config.URL["watchcow.app"].URL; got != "/cgi/ThirdParty/watchcow.app/index.cgi/redirect/watchcow.app/_/dashboard" {
+	if got := config.URL["watchcow.app.main"].URL; got != "/cgi/ThirdParty/watchcow.app/index.cgi/redirect/watchcow.app/_/dashboard" {
 		t.Errorf("normalized redirect URL = %q", got)
 	}
 }

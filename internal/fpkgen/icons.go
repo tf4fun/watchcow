@@ -29,7 +29,9 @@ func (g *Generator) handleIcons(appDir string, config *AppConfig) error {
 	basePath := getBasePath(config.Labels)
 
 	// Process each entry's icon
-	for _, entry := range config.Entries {
+	rootEntry := config.GetDefaultEntry()
+	for i := range config.Entries {
+		entry := &config.Entries[i]
 		entryIcon, err := loadIcon(entry.Icon, basePath)
 		if err != nil && entry.Icon != "" {
 			fmt.Printf("Warning: Failed to load icon for entry '%s': %v\n", entry.Name, err)
@@ -70,41 +72,13 @@ func (g *Generator) handleIcons(appDir string, config *AppConfig) error {
 			return fmt.Errorf("failed to save icon %s: %w", icon256Name, err)
 		}
 
-		// For default entry, also save to root directory as ICON.PNG and ICON_256.PNG
-		if entry.Name == "" {
+		// Use the unnamed entry or the first named entry for package icons.
+		if entry == rootEntry {
 			if err := saveImage(icon64, filepath.Join(appDir, "ICON.PNG")); err != nil {
 				return fmt.Errorf("failed to save ICON.PNG: %w", err)
 			}
 			if err := saveImage(icon256, filepath.Join(appDir, "ICON_256.PNG")); err != nil {
 				return fmt.Errorf("failed to save ICON_256.PNG: %w", err)
-			}
-		}
-	}
-
-	// If no entries had a default entry, use first entry's icon for root icons
-	if len(config.Entries) > 0 {
-		hasDefaultEntry := false
-		for _, entry := range config.Entries {
-			if entry.Name == "" {
-				hasDefaultEntry = true
-				break
-			}
-		}
-
-		if !hasDefaultEntry {
-			// Use first entry's icon for root icons
-			firstEntry := config.Entries[0]
-			entryIcon, _ := loadIcon(firstEntry.Icon, basePath)
-			if entryIcon == nil {
-				if defaultIcon == nil {
-					defaultIcon, _ = loadDefaultIcon()
-				}
-				entryIcon = defaultIcon
-			}
-			if entryIcon != nil {
-				icon64, icon256 := prepareIcons(entryIcon)
-				saveImage(icon64, filepath.Join(appDir, "ICON.PNG"))
-				saveImage(icon256, filepath.Join(appDir, "ICON_256.PNG"))
 			}
 		}
 	}

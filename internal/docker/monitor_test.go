@@ -364,7 +364,7 @@ func TestAppConfigFromStoredPopulatesManifestPortFromUnnamedEntry(t *testing.T) 
 		t.Errorf("unnamed entry title = %q, want display name", config.GetEntry("").Title)
 	}
 	data := fpkgen.NewTemplateData(config)
-	if data.Port != "8080" || data.DefaultLaunchEntry != "watchcow.test" {
+	if data.Port != "8080" || data.DefaultLaunchEntry != "watchcow.test.main" {
 		t.Errorf("template data does not match stored entry: %+v", data)
 	}
 }

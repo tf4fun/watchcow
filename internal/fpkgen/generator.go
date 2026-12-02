@@ -98,6 +98,16 @@ func (g *Generator) GenerateFromConfig(config *AppConfig, appDir string) error {
 		return err
 	}
 
+	// Older single-entry configs store the desktop entry at the app level.
+	if len(config.Entries) == 0 {
+		single := *config
+		single.Entries = []Entry{{
+			Title: config.DisplayName, Protocol: config.Protocol, Port: config.Port,
+			Path: config.Path, UIType: config.UIType, AllUsers: config.AllUsers, Icon: config.Icon,
+		}}
+		config = &single
+	}
+
 	// Remove existing directory if exists
 	if err := os.RemoveAll(appDir); err != nil {
 		return fmt.Errorf("failed to remove existing directory: %w", err)

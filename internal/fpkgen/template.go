@@ -182,7 +182,7 @@ type EntryControlData struct {
 // EntryData holds data for a single UI entry in template rendering
 type EntryData struct {
 	Name          string // Entry name (empty for default)
-	FullName      string // Full entry name: AppName or AppName.EntryName
+	FullName      string // Desktop entry ID including the appname prefix
 	Title         string // Display title
 	Protocol      string
 	Port          string
@@ -276,6 +276,14 @@ func NewTemplateData(config *AppConfig) *TemplateData {
 	// Convert entries to template data
 	var defaultLaunchEntry string
 	var defaultLaunchPort string
+	namedEntries := make(map[string]bool, len(config.Entries))
+	for _, entry := range config.Entries {
+		namedEntries[entry.Name] = true
+	}
+	defaultEntryName := "main"
+	for suffix := 2; namedEntries[defaultEntryName]; suffix++ {
+		defaultEntryName = fmt.Sprintf("main%d", suffix)
+	}
 	for _, entry := range config.Entries {
 		// Generate icon filename: "icon_{0}.png" for default, "icon_<name>_{0}.png" for named
 		iconFilename := "icon_{0}.png"
@@ -283,11 +291,11 @@ func NewTemplateData(config *AppConfig) *TemplateData {
 			iconFilename = "icon_" + entry.Name + "_{0}.png"
 		}
 
-		// Generate full entry name: AppName for default, AppName.EntryName for named
-		fullName := config.AppName
-		if entry.Name != "" {
-			fullName = config.AppName + "." + entry.Name
+		entryName := entry.Name
+		if entryName == "" {
+			entryName = defaultEntryName
 		}
+		fullName := config.AppName + "." + entryName
 
 		// Apply defaults for entry fields
 		protocol := entry.Protocol
