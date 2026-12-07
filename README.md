@@ -28,7 +28,7 @@ services:
 
 ### Dashboard 简易配置
 
-未配置 `watchcow.enable=true` 的容器可以直接在 Dashboard 中点击“配置”，生成一个与早期版本兼容的不具名入口：
+在 fnOS 应用中心打开 WatchCow 后，可以查看容器的镜像、端口映射、运行状态和应用配置。对还没有 WatchCow 配置的容器，在「应用配置」列点击「添加配置」，即可创建一个应用入口。通过 Docker 标签管理的容器会显示「由标签配置」。
 
 - 有端口映射时，直接选择 NAS 上的映射端口。
 - 使用 `network_mode: host` 时，手动填写容器监听的端口。
@@ -36,7 +36,7 @@ services:
 
 如需多个入口、文件关联或更细的入口权限，可以使用 Docker 标签。参见下方的[配置标签](#配置标签)。
 
-![WatchCow 管理面板](README.assets/dashboard.png)
+![WatchCow 管理面板中的容器列表、端口映射、运行状态和添加配置按钮](README.assets/dashboard.png)
 
 ### 完整配置示例
 
