@@ -1,27 +1,64 @@
 # WatchCow
 
-**飞牛OS (fnOS) Docker 容器自动应用化工具**
+WatchCow 将 Docker 容器注册为飞牛 OS（fnOS）应用，让你从飞牛桌面或应用中心打开容器服务。可以用 Docker Compose 标签启用自动注册，也可以在 WatchCow 管理面板中配置容器。
 
-WatchCow 监控 Docker 容器事件，自动将带有 `watchcow.enable=true` 标签的容器转换为 fnOS 原生应用，通过 `appcenter-cli install-local` 安装到应用中心。
+[安装](#安装) · [快速开始](#使用方法) · [配置标签](#配置标签) · [开发与打包](#开发)
 
-## AI 助手
+## 安装
 
-不熟悉配置？试试让 AI 助手快速将普通 Docker Compose 转换为 WatchCow 格式：
+按设备架构下载 `watchcow-x86.fpk`（x86-64）或 `watchcow-arm.fpk`（ARM64），在 fnOS 应用中心选择「本地安装」。[下载最新正式版](https://github.com/tf4fun/watchcow/releases/latest)
 
-<table>
-  <tr>
-    <td width="80">
-      <a href="https://www.doubao.com/bot/vW5CFHu6">
-        <img src="README.assets/icon_circle.png" width="64" alt="WatchCow AI 助手" />
-      </a>
-    </td>
-    <td>
-      <b>WatchCow 小助手</b><br/>
-      帮助将 Docker Compose 转换为 WatchCow 格式，协助排查部署问题<br/>
-      <sub>基于豆包智能体搭建 · <a href="https://www.doubao.com/bot/vW5CFHu6">开始对话</a></sub>
-    </td>
-  </tr>
-</table>
+## 使用方法
+
+### 基本用法
+
+在 Compose 服务的 `labels` 下加入 `watchcow.enable: "true"`。下面的 Nginx 示例将容器的 `80` 端口映射到 NAS 的 `8080` 端口。
+
+```yaml
+services:
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "8080:80"
+    labels:
+      watchcow.enable: "true"
+```
+
+保存为 `compose.yaml` 后运行 `docker compose up -d`。容器启动后，WatchCow 会将它注册为 fnOS 应用。
+
+### Dashboard 简易配置
+
+未配置 `watchcow.enable=true` 的容器可以直接在 Dashboard 中点击“配置”，生成一个与早期版本兼容的不具名入口：
+
+- 有端口映射时，直接选择 NAS 上的映射端口。
+- 使用 `network_mode: host` 时，手动填写容器监听的端口。
+- 没有端口映射时，可以手动填写 NAS 上可访问的端口。只需要外部跳转时，填写外部地址并将端口留空。
+
+如需多个入口、文件关联或更细的入口权限，可以使用 Docker 标签。参见下方的[配置标签](#配置标签)。
+
+![WatchCow 管理面板](README.assets/dashboard.png)
+
+### 完整配置示例
+
+```yaml
+services:
+  memos:
+    image: neosmemo/memos:stable
+    ports:
+      - "5230:5230"
+    volumes:
+      - /vol1/1000/docker/memos:/var/opt/memos
+    labels:
+      watchcow.enable: "true"
+      watchcow.display_name: "Memos"
+      watchcow.desc: "轻量级笔记应用"
+      watchcow.service_port: "5230"
+      watchcow.protocol: "http"
+      watchcow.path: "/"
+      watchcow.icon: "https://example.com/memos-icon.png"
+```
+
+仓库还提供可直接参考的 Compose 配置。[Nginx 端口映射](examples/nginx/) · [Memos 自定义应用信息](examples/memos/) · [Bilibili 外部跳转](examples/bilibili/) · [书签与本地图标](examples/bookmark/)
 
 ## 功能特性
 
@@ -30,10 +67,8 @@ WatchCow 监控 Docker 容器事件，自动将带有 `watchcow.enable=true` 标
 - **生命周期同步** - 容器启动/停止/销毁与 fnOS 应用状态同步
 - **灵活配置** - 通过 Docker labels 自定义应用信息
 - **图标支持** - 支持 HTTP URL 或本地文件 (`file://...`) 作为图标，自动转换多种格式
-- **Dashboard** - 内置应用管理面板，可通过应用商店打开，查看和管理所有 WatchCow 应用
+- **Dashboard** - 从 fnOS 应用中心打开 WatchCow，查看容器并管理已配置的入口
 - **URL 重定向** - 支持 `watchcow.redirect` 配置外部链接跳转，支持 `watchcow.redirect_force_external` 强制走外部地址
-
-![Dashboard](README.assets/dashboard.png)
 
 ## 工作原理
 
@@ -58,58 +93,6 @@ appcenter-cli install-local
 | 容器停止 | `appcenter-cli stop` |
 | 容器销毁 | `appcenter-cli uninstall` |
 
-## 安装
-
-从 [Releases](https://github.com/tf4fun/watchcow/releases) 下载 `watchcow.fpk`，在 fnOS 应用中心使用"本地安装"功能安装。
-
-## 使用方法
-
-### 基本用法
-
-在容器上添加 `watchcow.enable=true` 标签：
-
-```yaml
-services:
-  nginx:
-    image: nginx:alpine
-    ports:
-      - "8080:80"
-    labels:
-      watchcow.enable: "true"
-```
-
-启动容器后，WatchCow 会自动将其安装为 fnOS 应用。
-
-### Dashboard 简易配置
-
-未配置 `watchcow.enable=true` 的容器可以直接在 Dashboard 中点击“配置”，生成一个与早期版本兼容的不具名入口：
-
-- 有端口映射时直接选择可访问端口
-- `network_mode: host` 时手动填写容器监听端口
-- 没有映射端口时配置外部跳转地址
-
-Dashboard 面向单入口的一键构建；多入口、文件关联、入口权限等高级能力继续通过 Docker labels 配置。
-
-### 完整配置示例
-
-```yaml
-services:
-  memos:
-    image: neosmemo/memos:stable
-    ports:
-      - "5230:5230"
-    volumes:
-      - /vol1/1000/docker/memos:/var/opt/memos
-    labels:
-      watchcow.enable: "true"
-      watchcow.display_name: "Memos"
-      watchcow.desc: "轻量级笔记应用"
-      watchcow.service_port: "5230"
-      watchcow.protocol: "http"
-      watchcow.path: "/"
-      watchcow.icon: "https://example.com/memos-icon.png"
-```
-
 ## 配置标签
 
 ### 应用级配置
@@ -117,8 +100,8 @@ services:
 | 标签 | 必需 | 默认值 | 说明 |
 |------|------|--------|------|
 | `watchcow.enable` | 是 | - | 设为 `"true"` 启用 |
-| `watchcow.appname` | 否 | `watchcow.<容器名>` | 应用唯一标识；长度为 3–32 个字符，以字母或数字开头，仅允许 ASCII 字母、数字、`.`、`_`、`-` |
-| `watchcow.display_name` | 否 | 容器名 | 桌面及应用商店中的显示名称 |
+| `watchcow.appname` | 否 | 根据容器名生成，如 `watchcow.nginx` | 应用唯一标识。自定义时使用 3–32 个 ASCII 字符，以字母或数字开头，可包含 `.`、`_`、`-` |
+| `watchcow.display_name` | 否 | 容器名 | 桌面和应用中心中的显示名称 |
 | `watchcow.desc` | 否 | 镜像名 | 应用描述 |
 | `watchcow.version` | 否 | `1.0.0` | 应用版本 |
 | `watchcow.maintainer` | 否 | `WatchCow` | 维护者 |
@@ -128,9 +111,11 @@ services:
 
 不带 `<entry>` 的标签定义不具名入口。应用卡片优先打开可见的不具名入口。生成包使用 `<appname>.main` 作为它的桌面入口 ID。如果已有名为 `main` 的入口，则依次尝试 `main2`、`main3`，直到找到空闲名称。旧版生成的应用在重新安装后，引用原入口 ID 的快捷方式可能需要重新添加。
 
+端口填写 NAS 上用于访问服务的 TCP 端口。比如 Compose 使用 `"8080:80"` 时，`watchcow.service_port` 填 `"8080"`。如果映射了多个端口，可以显式指定要打开的 Web UI 端口。
+
 | 标签 | 必需 | 默认值 | 说明 |
 |------|------|--------|------|
-| `watchcow.service_port` | 否 | 首个暴露端口 | Web UI 端口；redirect 模式下用于探测和构造内网地址；host 网络且无端口映射时需显式填写 |
+| `watchcow.service_port` | 否 | 首个 TCP 映射的宿主机端口 | 普通入口使用此端口打开服务。跳转入口用它构造内网地址。host 网络下，打开本地服务需要显式填写监听端口 |
 | `watchcow.protocol` | 否 | `http` | 协议 (`http`/`https`)；redirect 模式下用于内网地址 |
 | `watchcow.path` | 否 | `/` | URL 路径；redirect 模式下会合并到内网或外部目标 URL |
 | `watchcow.redirect` | 否 | - | 外部回退 URL；默认先在内网探测本地端口，探测失败或从外网访问时跳转到该地址；HTTPS fnOS 页面打开本地 HTTP 服务时浏览器无法执行探测，会直接尝试内网地址 |
@@ -147,9 +132,7 @@ services:
 
 ### 多入口配置
 
-WatchCow 支持为单个应用配置多个入口。使用 `watchcow.<entry>.<field>` 格式定义命名入口：
-
-建议继续使用不具名入口作为主入口，仅为管理后台、编辑器等附加任务增加命名入口。`_` 保留用于 CGI 路由中表示不具名入口，不能用作 `<entry>` 名称。
+使用 `watchcow.<entry>.<field>` 为管理后台、编辑器等单独配置命名入口。入口名可包含 ASCII 字母、数字、`_` 和 `-`。`_` 单独使用时保留给不具名入口的 CGI 路由。
 
 | 标签 | 说明 |
 |------|------|
@@ -163,7 +146,7 @@ WatchCow 支持为单个应用配置多个入口。使用 `watchcow.<entry>.<fie
 | `watchcow.<entry>.title` | 入口标题（默认：`display_name - entry`） |
 | `watchcow.<entry>.icon` | 入口图标 |
 | `watchcow.<entry>.file_types` | 支持的文件类型（逗号分隔），用于文件右键菜单 |
-| `watchcow.<entry>.no_display` | 设为 `true` 则不在桌面显示，仅在右键菜单显示 |
+| `watchcow.<entry>.no_display` | 设为 `true` 时隐藏桌面图标。可同时用 `file_types` 注册文件右键入口 |
 | `watchcow.<entry>.control.access_perm` | 访问权限设置权限：`editable`/`readonly`/`hidden` |
 | `watchcow.<entry>.control.port_perm` | 端口设置权限：`editable`/`readonly`/`hidden` |
 | `watchcow.<entry>.control.path_perm` | 路径设置权限：`editable`/`readonly`/`hidden` |
@@ -242,19 +225,15 @@ icons/
 └── admin.webp     # 用于名为 admin 的命名入口
 ```
 
-**手动指定图标：**
+**手动指定图标**
 
-```yaml
-# HTTP/HTTPS URL
-watchcow.icon: "https://example.com/icon.png"
+从下表选择一个值填入 `watchcow.icon`，或用 `watchcow.<entry>.icon` 为命名入口配置。
 
-# 本地文件（绝对路径）
-watchcow.icon: "file:///path/to/icon.png"
-
-# 本地文件（相对路径，相对于 compose 文件所在目录）
-watchcow.icon: "file://./icons/icon.png"
-watchcow.icon: "file://icons/icon.png"
-```
+| 来源 | 标签值示例 |
+|------|------------|
+| HTTP 或 HTTPS | `https://example.com/icon.png` |
+| NAS 上的绝对路径 | `file:///path/to/icon.png` |
+| Compose 工作目录下的相对路径 | `file://./icons/icon.png` |
 
 **支持的图标格式：**
 
@@ -270,7 +249,7 @@ watchcow.icon: "file://icons/icon.png"
 
 **相对路径说明：**
 
-使用 Docker Compose 部署时，`file://` 相对路径会相对于 compose 文件所在目录解析。这是通过读取容器的 `com.docker.compose.project.working_dir` 标签实现的。
+WatchCow 使用 Docker Compose 写在容器上的 `com.docker.compose.project.working_dir` 标签解析相对路径。使用普通 `docker run` 创建容器时，可以填写 NAS 上的绝对路径。
 
 ```
 project/
@@ -291,16 +270,37 @@ go build -o watchcow ./cmd/watchcow
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o watchcow ./cmd/watchcow
 ```
 
-### 构建 fpk 包
+### 构建本地调试包
 
 ```bash
 # 编译并放入 fnos-app
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o fnos-app/app/watchcow ./cmd/watchcow
 
-# 使用 fnpack 打包
+# 使用支持签名的 fnpack 构建本地调试包
 cd fnos-app
-fnpack build
+fnpack build --nosign
 ```
+
+### 配置 CI 发布签名
+
+由版本标签触发的预发布和正式发布都会为 x86-64 和 ARM64 安装包签名。分支和 PR 的构建用于调试，使用 `--nosign`。
+
+首次申请证书时，在项目目录之外新建一个目录，执行以下命令生成私钥和证书请求。
+
+```bash
+umask 077
+openssl req -new -newkey rsa:2048 -nodes -keyout developer.key -out developer.csr \
+  -subj "/CN=fnOS Development/O=fnOS/OU=P1"
+```
+
+在飞牛开发者中心只上传 `developer.csr`，然后下载签发的 `developer.crt`。在签名材料目录运行以下命令，将配套的私钥和证书以原始 PEM 格式存入 GitHub Actions 仓库 Secrets。
+
+```bash
+gh secret set FNOS_DEVELOPER_KEY --repo tf4fun/watchcow < developer.key
+gh secret set FNOS_DEVELOPER_CERT --repo tf4fun/watchcow < developer.crt
+```
+
+缺少任一 Secret 或签名失败时，CI 会停止发布。签名材料申请和更新步骤见[飞牛应用签名文档](https://developer.fnnas.com/docs/quick-started/app-signing)。
 
 ### 调试
 
@@ -335,15 +335,13 @@ v0.2 版本进行了重构，标签名称有以下变更：
 
 ## FAQ
 
-### 为什么修改了 label 后未生效？
+### 为什么修改了 Docker 标签后未生效？
 
-1. **容器元数据不可变** - Docker 容器在创建后，关闭或启动容器不会更新元数据（包括 labels）。请确保删除容器并重新创建，让新的 label 生效。
-
-2. **图标有浏览器缓存** - 如果修改了图标但显示的还是旧图标，可能是浏览器缓存导致。尝试清理浏览器缓存后再加载。
+保存 Compose 配置后，运行 `docker compose up -d`，让 Compose 按新配置重建容器。若容器已经重建但仍显示旧图标，可以清理浏览器缓存后再加载。
 
 ## 许可证
 
-MIT License
+[MIT License](LICENSE)
 
 ## 致谢
 
