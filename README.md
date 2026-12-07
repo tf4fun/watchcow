@@ -4,6 +4,8 @@ WatchCow 将 Docker 容器注册为飞牛 OS（fnOS）应用，让你从飞牛�
 
 [安装](#安装) · [快速开始](#使用方法) · [配置标签](#配置标签) · [开发与打包](#开发)
 
+![WatchCow 管理面板中的容器列表、端口映射、运行状态和添加配置按钮](README.assets/dashboard.png)
+
 ## 安装
 
 按设备架构下载 `watchcow-x86.fpk`（x86-64）或 `watchcow-arm.fpk`（ARM64），在 fnOS 应用中心选择「本地安装」。[下载最新正式版](https://github.com/tf4fun/watchcow/releases/latest)
@@ -35,8 +37,6 @@ services:
 - 没有端口映射时，可以手动填写 NAS 上可访问的端口。只需要外部跳转时，填写外部地址并将端口留空。
 
 如需多个入口、文件关联或更细的入口权限，可以使用 Docker 标签。参见下方的[配置标签](#配置标签)。
-
-![WatchCow 管理面板中的容器列表、端口映射、运行状态和添加配置按钮](README.assets/dashboard.png)
 
 ### 完整配置示例
 
