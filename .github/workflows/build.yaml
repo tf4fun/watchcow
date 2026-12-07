@@ -34,9 +34,18 @@ jobs:
 
       - name: Update manifest version from tag
         if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
         run: |
           VERSION=${GITHUB_REF#refs/tags/v}
-          sed -i "s/^version.*=.*/version      = ${VERSION}/" fnos-app/manifest
+          # GitHub RC tags use .rcN; fnpack requires a numeric -N revision.
+          if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.rc([0-9]+)$ ]]; then
+            VERSION="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
+            echo "::error::Invalid fnOS version derived from tag: $VERSION"
+            exit 1
+          fi
+          sed -i "s/^version[[:space:]]*=.*/version      = ${VERSION}/" fnos-app/manifest
           echo "Updated manifest version to ${VERSION}"
 
       - name: Set manifest platform
@@ -87,6 +96,10 @@ jobs:
           unset FNOS_DEVELOPER_KEY FNOS_DEVELOPER_CERT
 
           /tmp/fnpack build --key "$signing_dir/developer.key" --cert "$signing_dir/developer.crt"
+          if [[ ! -s watchcow.fpk ]]; then
+            echo "::error::fnpack did not create watchcow.fpk."
+            exit 1
+          fi
           tar -tzf watchcow.fpk | sed 's|^\./||' > "$signing_dir/package-contents"
           for file in signature.json checksums.json developer.crt; do
             if ! grep -Fxq "META-INF/$file" "$signing_dir/package-contents"; then
