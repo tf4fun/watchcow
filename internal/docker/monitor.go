@@ -1476,11 +1476,9 @@ func (m *Monitor) Start(ctx context.Context) {
 func (m *Monitor) listenToDockerEvents(ctx context.Context) {
 	// Set up event filters
 	eventFilters := filters.NewArgs()
+	// Subscribe to every container event so the run log shows the full
+	// lifecycle; only start/stop/die/destroy drive app operations.
 	eventFilters.Add("type", "container")
-	eventFilters.Add("event", "start")
-	eventFilters.Add("event", "stop")
-	eventFilters.Add("event", "die")
-	eventFilters.Add("event", "destroy")
 
 	eventChan, errChan := m.cli.Events(ctx, events.ListOptions{
 		Filters: eventFilters,
@@ -1512,6 +1510,7 @@ func (m *Monitor) listenToDockerEvents(ctx context.Context) {
 				m.reconnectDockerEvents(ctx, "Docker event channel closed, reconnecting...")
 				return
 			}
+			logDockerEvent(event)
 			m.handleDockerEvent(ctx, event)
 		}
 	}
@@ -1545,7 +1544,7 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 
 	switch event.Action {
 	case "start":
-		slog.Info("Container started", "container", containerName, "id", containerID)
+		slog.Debug("Container started", "container", containerName, "id", containerID)
 
 		// Inspect container to get full info
 		info, err := m.cli.ContainerInspect(ctx, containerID)
@@ -1597,7 +1596,7 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 		}
 
 	case "stop", "die":
-		slog.Info("Container stopped", "container", containerName, "id", containerID)
+		slog.Debug("Container stopped", "container", containerName, "id", containerID)
 
 		// Update state
 		m.updateContainerState(containerID, nil, func(state *ContainerState) {
@@ -1611,7 +1610,7 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 		})
 
 	case "destroy":
-		slog.Info("Container destroyed", "container", containerName, "id", containerID)
+		slog.Debug("Container destroyed", "container", containerName, "id", containerID)
 		m.updateContainerState(containerID, nil, func(state *ContainerState) {
 			state.State = "destroyed"
 		})

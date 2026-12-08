@@ -1,0 +1,31 @@
+{{define "head_assets"}}
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <style>{{.BulmaCSS}}</style>
+    <style>{{.ThemeCSS}}</style>
+    <script>{{.HtmxJS}}</script>
+{{end}}
+
+{{/* Links are relative on purpose: the app is served below a CGI prefix. */}}
+{{define "sidebar"}}
+<aside class="app-sidebar">
+    <div class="brand-lockup">
+        <div class="brand-mark" aria-hidden="true">W</div>
+        <div>
+            <h1 class="brand-name">WatchCow</h1>
+            <p class="brand-context">容器应用管理</p>
+        </div>
+    </div>
+    <nav class="sidebar-nav" aria-label="页面切换">
+        <a class="sidebar-link{{if eq .Active "dashboard"}} is-active{{end}}" href="./"{{if eq .Active "dashboard"}} aria-current="page"{{end}}>
+            <svg class="sidebar-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h7v7H4zM13 5h7v4h-7zM13 11h7v8h-7zM4 14h7v5H4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+            <span>配置面板</span>
+        </a>
+        <a class="sidebar-link{{if eq .Active "logs"}} is-active{{end}}" href="logs"{{if eq .Active "logs"}} aria-current="page"{{end}}>
+            <svg class="sidebar-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5zM8.5 9h7M8.5 12.5h7M8.5 16h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>运行日志</span>
+        </a>
+    </nav>
+    <div class="sidebar-meta topbar-meta">服务已连接</div>
+</aside>
+{{end}}

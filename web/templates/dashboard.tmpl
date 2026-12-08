@@ -1,26 +1,11 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>WatchCow 控制面板</title>
-    <style>{{.BulmaCSS}}</style>
-    <style>{{.ThemeCSS}}</style>
-    <script>{{.HtmxJS}}</script>
+    {{template "head_assets" .}}
+    <title>WatchCow 配置面板</title>
 </head>
 <body class="dashboard-shell">
-    <header class="dashboard-topbar">
-        <div class="dashboard-container dashboard-topbar-inner">
-            <div class="brand-lockup">
-                <div class="brand-mark" aria-hidden="true">W</div>
-                <div>
-                    <h1 class="brand-name">WatchCow</h1>
-                    <p class="brand-context">容器应用管理</p>
-                </div>
-            </div>
-            <div class="topbar-meta">服务已连接</div>
-        </div>
-    </header>
+    {{template "sidebar" .}}
     <main class="dashboard-main">
         <div class="dashboard-container">
             <div id="main-content" hx-get="containers" hx-trigger="load" hx-swap="innerHTML">

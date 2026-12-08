@@ -23,6 +23,7 @@ import (
 
 	"watchcow/internal/app"
 	"watchcow/internal/docker"
+	"watchcow/internal/eventlog"
 	"watchcow/web"
 )
 
@@ -50,6 +51,7 @@ type DashboardHandler struct {
 	lister  ContainerLister
 	trigger AppTrigger
 	tmpl    *template.Template
+	events  *eventlog.Store
 }
 
 // NewDashboardHandler creates a new dashboard handler.
@@ -64,7 +66,10 @@ func NewDashboardHandler(storage *DashboardStorage, lister ContainerLister, trig
 
 	// Parse all dashboard templates
 	templateFiles := []string{
+		"templates/layout.tmpl",
 		"templates/dashboard.tmpl",
+		"templates/logs.tmpl",
+		"templates/logs_list.tmpl",
 		"templates/container_list.tmpl",
 		"templates/container_form.tmpl",
 	}
@@ -87,17 +92,31 @@ func NewDashboardHandler(storage *DashboardStorage, lister ContainerLister, trig
 		lister:  lister,
 		trigger: trigger,
 		tmpl:    tmpl,
+		events:  eventlog.NewStore(eventlog.DefaultCapacity, ""),
 	}, nil
+}
+
+// SetEventLog sets the store that backs the run log page and receives
+// dashboard operations. It must be called before the handler serves requests.
+func (h *DashboardHandler) SetEventLog(store *eventlog.Store) {
+	if store != nil {
+		h.events = store
+	}
 }
 
 // Mount registers the dashboard routes on the given router.
 func (h *DashboardHandler) Mount(r chi.Router) {
-	r.Get("/", h.handleDashboard)
-	r.Get("/containers", h.handleContainerList)
-	// Use container ID in URL path (safe characters, no encoding issues)
-	r.Get("/containers/{id}", h.handleContainerForm)
-	r.Post("/containers/{id}", h.handleContainerSave)
-	r.Delete("/containers/{id}", h.handleContainerDelete)
+	r.Group(func(r chi.Router) {
+		r.Use(h.logRequests)
+		r.Get("/", h.handleDashboard)
+		r.Get("/containers", h.handleContainerList)
+		// Use container ID in URL path (safe characters, no encoding issues)
+		r.Get("/containers/{id}", h.handleContainerForm)
+		r.Post("/containers/{id}", h.handleContainerSave)
+		r.Delete("/containers/{id}", h.handleContainerDelete)
+		r.Get("/logs", h.handleLogs)
+		r.Get("/logs/entries", h.handleLogEntries)
+	})
 }
 
 // listContainers fetches containers and enriches with storage info.
@@ -263,38 +282,12 @@ func (h *DashboardHandler) getContainerByID(ctx context.Context, id string) (*Co
 	return nil, fmt.Errorf("container not found: %s", id)
 }
 
-// dashboardData holds data for the main dashboard template.
-type dashboardData struct {
-	BulmaCSS template.CSS
-	ThemeCSS template.CSS
-	HtmxJS   template.JS
-}
-
 // handleDashboard renders the main dashboard page.
 func (h *DashboardHandler) handleDashboard(w http.ResponseWriter, r *http.Request) {
-	// Load CSS
-	cssBytes, err := web.Assets.ReadFile("css/bulma.min.css")
+	data, err := h.pageData("dashboard")
 	if err != nil {
-		h.renderError(w, http.StatusInternalServerError, "加载 CSS 失败")
+		h.renderError(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	themeBytes, err := web.Assets.ReadFile("css/dashboard.css")
-	if err != nil {
-		h.renderError(w, http.StatusInternalServerError, "加载主题样式失败")
-		return
-	}
-
-	// Load HTMX JS
-	htmxBytes, err := web.Assets.ReadFile("js/htmx.min.js")
-	if err != nil {
-		h.renderError(w, http.StatusInternalServerError, "加载 HTMX 失败")
-		return
-	}
-
-	data := dashboardData{
-		BulmaCSS: template.CSS(cssBytes),
-		ThemeCSS: template.CSS(themeBytes),
-		HtmxJS:   template.JS(htmxBytes),
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -351,6 +344,7 @@ func (h *DashboardHandler) handleContainerForm(w http.ResponseWriter, r *http.Re
 		h.renderError(w, http.StatusNotFound, "未找到容器")
 		return
 	}
+	noteRequest(r, "container", container.Name)
 	// Get stored config or create default
 	config := h.storage.Get(container.ConfigKey)
 	if configOperationInProgress(container, config) {
@@ -393,6 +387,7 @@ func (h *DashboardHandler) handleContainerSave(w http.ResponseWriter, r *http.Re
 		h.renderError(w, http.StatusNotFound, "未找到容器")
 		return
 	}
+	noteRequest(r, "container", container.Name)
 
 	if container.HasLabelConfig {
 		h.renderError(w, http.StatusForbidden, "标签配置的容器无法修改")
@@ -565,6 +560,7 @@ func (h *DashboardHandler) handleContainerDelete(w http.ResponseWriter, r *http.
 		h.renderError(w, http.StatusNotFound, "未找到容器")
 		return
 	}
+	noteRequest(r, "container", container.Name)
 	if container.HasLabelConfig {
 		h.renderError(w, http.StatusForbidden, "标签配置的容器无法从 Dashboard 卸载")
 		return

@@ -12,11 +12,20 @@ import (
 
 	"watchcow/internal/cgi"
 	"watchcow/internal/docker"
+	"watchcow/internal/eventlog"
 	"watchcow/internal/server"
 )
 
 // fallbackSocketPath is used when TRIM_PKGVAR is not set
 const fallbackSocketPath = "/tmp/watchcow/watchcow.sock"
+
+// getEventLogPath returns where the run log is persisted so it survives restarts.
+func getEventLogPath() string {
+	if pkgVar := os.Getenv("TRIM_PKGVAR"); pkgVar != "" {
+		return filepath.Join(pkgVar, "events.jsonl")
+	}
+	return "/tmp/watchcow/events.jsonl"
+}
 
 // getDefaultSocketPath returns socket path based on environment
 func getDefaultSocketPath() string {
@@ -68,7 +77,10 @@ func runServerMode(socketPath string, debug bool) {
 	opts := &slog.HandlerOptions{
 		Level: logLevel,
 	}
-	logHandler := slog.NewTextHandler(os.Stdout, opts)
+	// Tee every log record into the run log shown on the dashboard's log page.
+	eventStore := eventlog.NewStore(eventlog.DefaultCapacity, getEventLogPath())
+	defer eventStore.Close()
+	logHandler := eventlog.NewHandler(slog.NewTextHandler(os.Stdout, opts), eventStore)
 	logger := slog.New(logHandler)
 	slog.SetDefault(logger)
 
@@ -108,6 +120,8 @@ func runServerMode(socketPath string, debug bool) {
 		slog.Error("Failed to create dashboard handler", "error", err)
 		os.Exit(1)
 	}
+
+	dashboardHandler.SetEventLog(eventStore)
 
 	router := server.NewRouter(redirectHandler, dashboardHandler)
 

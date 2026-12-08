@@ -172,8 +172,15 @@ func TestDashboardHandler_Dashboard(t *testing.T) {
 	}
 
 	body := w.Body.String()
-	if !strings.Contains(body, "WatchCow 控制面板") {
+	if !strings.Contains(body, "WatchCow 配置面板") {
 		t.Error("response should contain dashboard title")
+	}
+	// Sidebar links to both pages, with the dashboard marked active
+	if !strings.Contains(body, `href="logs"`) || !strings.Contains(body, `href="./"`) {
+		t.Error("response should contain sidebar links to both pages")
+	}
+	if !strings.Contains(body, `is-active" href="./"`) {
+		t.Error("dashboard sidebar entry should be active")
 	}
 	if !strings.Contains(body, "WatchCow") {
 		t.Error("response should contain WatchCow branding")

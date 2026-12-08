@@ -55,6 +55,13 @@ go run ./cmd/debug-generator
 - Tracks container states (installed/not installed)
 - Event handling: start → install/start app, stop/die → stop app, destroy → uninstall app
 
+**1b. Run Log (`internal/eventlog/`, `internal/server/logs.go`)**
+- `Store` is a ring buffer (2000 entries) persisted as JSON lines (`$TRIM_PKGVAR/events.jsonl`, rotated at 2 MB)
+- `Handler` is a slog tee installed in `cmd/watchcow/main.go`: every slog record becomes an entry. Add `eventlog.CategoryKey, eventlog.CategoryDocker|CategoryWeb` attributes to file a record under a category; the default is `app`
+- Docker events: `docker/eventlog.go` logs every container event (except `exec_*`) before `handleDockerEvent`
+- Web operations: `DashboardHandler.logRequests` middleware; polling endpoints (`/containers`, `/logs/entries`) are skipped, handlers add details with `noteRequest`
+- UI: `/logs` page + `/logs/entries` HTMX partial (polling, not SSE, because the app is served through fnOS CGI which may buffer streams). Sidebar lives in `web/templates/layout.tmpl`; links must stay relative
+
 **2. FPK Generator (`internal/fpkgen/`)**
 - `generator.go` - Main generator, extracts config from container inspection, coordinates template rendering
 - `template.go` - Template engine using embedded Go templates, converts AppConfig to TemplateData
