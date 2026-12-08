@@ -58,14 +58,14 @@ func NewDashboardStorage() (*DashboardStorage, error) {
 
 	// Load existing data
 	if err := s.load(); err != nil {
-		slog.Warn("Failed to load dashboard storage, starting fresh", "path", filePath, "error", err)
+		slog.Warn("读取配置存储失败，将以空配置启动", "path", filePath, "error", err)
 	} else {
 		if count, err := s.migrateStoredAppNames(); err != nil {
-			slog.Warn("Failed to persist migrated dashboard app names", "path", filePath, "error", err)
+			slog.Warn("保存迁移后的应用名失败", "path", filePath, "error", err)
 		} else if count > 0 {
-			slog.Info("Migrated dashboard app names to fnOS limits", "path", filePath, "configs", count)
+			slog.Info("已按 fnOS 限制迁移应用名", "path", filePath, "configs", count)
 		}
-		slog.Debug("Loaded dashboard storage", "path", filePath, "configs", len(s.configs))
+		slog.Debug("已加载配置存储", "path", filePath, "configs", len(s.configs))
 	}
 
 	return s, nil
@@ -79,7 +79,7 @@ func (s *DashboardStorage) load() error {
 	// Check for interrupted atomic write: .tmp exists but main file is missing or stale
 	if _, err := os.Stat(tmpPath); err == nil {
 		if s.tryLoadFrom(tmpPath) == nil {
-			slog.Info("Recovered storage from incomplete save", "path", tmpPath)
+			slog.Info("已从未完成的保存中恢复配置存储", "path", tmpPath)
 			// Promote tmp to main file
 			os.Rename(tmpPath, s.filePath)
 			return nil

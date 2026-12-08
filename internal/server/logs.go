@@ -6,9 +6,11 @@ import (
 	"html/template"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5/middleware"
 
@@ -17,8 +19,9 @@ import (
 )
 
 const (
-	logPageLimit    = 200
-	logRefreshEvery = "3s"
+	logPageLimit      = 200
+	logRefreshEvery   = "3s"
+	maxLogSearchBytes = 200
 )
 
 // --- request logging --------------------------------------------------------
@@ -96,32 +99,33 @@ func (h *DashboardHandler) logRequests(next http.Handler) http.Handler {
 		if status == 0 {
 			status = http.StatusOK
 		}
-		level := eventlog.LevelInfo
+		level := slog.LevelInfo
 		switch {
 		case status >= 500:
-			level = eventlog.LevelError
+			level = slog.LevelError
 		case status >= 400:
-			level = eventlog.LevelWarn
+			level = slog.LevelWarn
 		}
 
-		attrs := []eventlog.Attr{{Key: "path", Value: r.URL.Path}}
+		attrs := []slog.Attr{
+			slog.String(eventlog.CategoryKey, eventlog.CategoryWeb),
+			slog.String("path", r.URL.Path),
+		}
 		note.mu.Lock()
-		attrs = append(attrs, note.attrs...)
+		for _, a := range note.attrs {
+			attrs = append(attrs, slog.String(a.Key, a.Value))
+		}
 		note.mu.Unlock()
 		attrs = append(attrs,
-			eventlog.Attr{Key: "status", Value: fmt.Sprint(status)},
-			eventlog.Attr{Key: "duration", Value: time.Since(start).Round(time.Millisecond).String()},
+			slog.Int("status", status),
+			slog.String("duration", time.Since(start).Round(time.Millisecond).String()),
 		)
 		if client := clientAddress(r); client != "" {
-			attrs = append(attrs, eventlog.Attr{Key: "client", Value: client})
+			attrs = append(attrs, slog.String("client", client))
 		}
 
-		h.events.Add(eventlog.Entry{
-			Level:    level,
-			Category: eventlog.CategoryWeb,
-			Message:  message,
-			Attrs:    attrs,
-		})
+		// Logged through slog so the operation also reaches the console.
+		h.logger.LogAttrs(r.Context(), level, message, attrs...)
 	})
 }
 
@@ -166,31 +170,108 @@ func logFilterFromRequest(r *http.Request) logFilter {
 	default:
 		f.Level = ""
 	}
-	if len(f.Search) > 200 {
-		f.Search = f.Search[:200]
-	}
+	// Cut on a character boundary so Chinese search terms stay valid UTF-8.
+	f.Search = cutUTF8(f.Search, maxLogSearchBytes)
 	return f
+}
+
+// cutUTF8 shortens s to at most max bytes without splitting a character.
+func cutUTF8(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	for max > 0 && !utf8.RuneStart(s[max]) {
+		max--
+	}
+	return s[:max]
+}
+
+// logLimitFromRequest returns how many entries to show: logPageLimit by
+// default, raised in logPageLimit steps by "show more", capped at what the
+// store keeps.
+func logLimitFromRequest(r *http.Request) int {
+	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	if err != nil || limit < logPageLimit {
+		return logPageLimit
+	}
+	return min(limit, eventlog.DefaultCapacity)
 }
 
 type logsPageData struct {
 	pageData
 	Filter  logFilter
+	Limit   int
 	Refresh string
 }
 
 type logRow struct {
 	eventlog.Entry
-	Clock string
-	Date  string
-	Label string // human readable category
+	Attrs     []logAttr // shadows Entry.Attrs with display labels
+	Clock     string    // time of day
+	ShortDate string    // month-day, set only for entries not from today
+	Title     string    // full timestamp for the tooltip
+	LastClock string    // time of the newest folded repeat
+	Label     string    // human readable category
 }
 
 type logListData struct {
-	Rows     []logRow
-	Total    int
-	Shown    int
-	Limit    int
-	Filtered bool
+	Rows      []logRow
+	Total     int
+	Shown     int
+	NextLimit int // limit for "show more"; 0 when everything is shown
+	Filtered  bool
+}
+
+// logAttr is an entry attribute with a Chinese label for display. Keys stay
+// English in code and in events.jsonl so they remain stable and greppable.
+type logAttr struct {
+	Key   string
+	Label string
+	Value string
+}
+
+var attrLabels = map[string]string{
+	"app":             "应用",
+	"appName":         "应用",
+	"appname":         "应用",
+	"container":       "容器",
+	"id":              "ID",
+	"image":           "镜像",
+	"error":           "错误",
+	"event":           "事件",
+	"exit_code":       "退出码",
+	"signal":          "信号",
+	"old_name":        "原名称",
+	"status":          "状态",
+	"state":           "状态",
+	"path":            "路径",
+	"duration":        "耗时",
+	"client":          "客户端",
+	"key":             "配置标识",
+	"old_key":         "原配置标识",
+	"new_key":         "新配置标识",
+	"revision":        "版本",
+	"volume":          "存储卷",
+	"label":           "标签",
+	"labels":          "标签",
+	"appDir":          "目录",
+	"output":          "输出",
+	"configs":         "配置数",
+	"count":           "数量",
+	"entries":         "入口数",
+	"type":            "类型",
+	"size":            "大小",
+	"filename":        "文件名",
+	"retry":           "重试",
+	"has_icon":        "含图标",
+	"content_changed": "内容已变更",
+}
+
+func attrLabel(key string) string {
+	if label, ok := attrLabels[key]; ok {
+		return label
+	}
+	return key
 }
 
 func categoryLabel(category string) string {
@@ -204,6 +285,33 @@ func categoryLabel(category string) string {
 	}
 }
 
+func newLogRow(e eventlog.Entry, now time.Time) logRow {
+	t := e.Time.In(now.Location())
+	row := logRow{
+		Entry: e,
+		Clock: t.Format("15:04:05"),
+		Title: t.Format("2006-01-02 15:04:05"),
+		Label: categoryLabel(e.Category),
+	}
+	for _, a := range e.Attrs {
+		row.Attrs = append(row.Attrs, logAttr{Key: a.Key, Label: attrLabel(a.Key), Value: a.Value})
+	}
+	if y, m, d := t.Date(); y != now.Year() || m != now.Month() || d != now.Day() {
+		row.ShortDate = t.Format("01-02")
+		if y != now.Year() {
+			row.ShortDate = t.Format("2006-01-02")
+		}
+	}
+	if e.Repeat > 0 {
+		last := e.LastTime.In(now.Location())
+		row.LastClock = last.Format("15:04:05")
+		if last.YearDay() != t.YearDay() || last.Year() != t.Year() {
+			row.LastClock = last.Format("01-02 15:04:05")
+		}
+	}
+	return row
+}
+
 // handleLogs renders the run log page.
 func (h *DashboardHandler) handleLogs(w http.ResponseWriter, r *http.Request) {
 	base, err := h.pageData("logs")
@@ -211,45 +319,49 @@ func (h *DashboardHandler) handleLogs(w http.ResponseWriter, r *http.Request) {
 		h.renderError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	data := logsPageData{pageData: base, Filter: logFilterFromRequest(r), Refresh: logRefreshEvery}
+	data := logsPageData{
+		pageData: base,
+		Filter:   logFilterFromRequest(r),
+		Limit:    logLimitFromRequest(r),
+		Refresh:  logRefreshEvery,
+	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := h.tmpl.ExecuteTemplate(w, "logs", data); err != nil {
-		slog.Error("Failed to render logs page", "error", err)
+		slog.Error("渲染运行日志页面失败", "error", err)
 	}
 }
 
-// handleLogEntries renders the log table partial (HTMX).
+// handleLogEntries renders the log list partial (HTMX).
 func (h *DashboardHandler) handleLogEntries(w http.ResponseWriter, r *http.Request) {
 	filter := logFilterFromRequest(r)
+	limit := logLimitFromRequest(r)
 	entries, total := h.events.Query(eventlog.Query{
 		Category: filter.Category,
 		MinLevel: filter.Level,
 		Search:   filter.Search,
-		Limit:    logPageLimit,
+		Limit:    limit,
 	})
 
+	now := time.Now()
 	rows := make([]logRow, len(entries))
 	for i, e := range entries {
-		rows[i] = logRow{
-			Entry: e,
-			Clock: e.Time.Format("15:04:05"),
-			Date:  e.Time.Format("2006-01-02"),
-			Label: categoryLabel(e.Category),
-		}
+		rows[i] = newLogRow(e, now)
 	}
 
 	data := logListData{
 		Rows:     rows,
 		Total:    total,
 		Shown:    len(rows),
-		Limit:    logPageLimit,
 		Filtered: filter != logFilter{},
+	}
+	if total > len(rows) {
+		data.NextLimit = min(limit+logPageLimit, eventlog.DefaultCapacity)
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	if err := h.tmpl.ExecuteTemplate(w, "logs_list", data); err != nil {
-		slog.Error("Failed to render log list", "error", err)
+		slog.Error("渲染日志列表失败", "error", err)
 	}
 }
 

@@ -56,11 +56,16 @@ go run ./cmd/debug-generator
 - Event handling: start → install/start app, stop/die → stop app, destroy → uninstall app
 
 **1b. Run Log (`internal/eventlog/`, `internal/server/logs.go`)**
-- `Store` is a ring buffer (2000 entries) persisted as JSON lines (`$TRIM_PKGVAR/events.jsonl`, rotated at 2 MB)
+- `Store` is a fixed-size ring buffer (2000 entries) persisted as JSON lines (`$TRIM_PKGVAR/events.jsonl`, rotated at 2 MB, restored on startup). Messages and attribute values are truncated (2 KB / 512 B) so lines stay small
+- Identical `app` messages (same level, message and attributes) within `RepeatWindow` (1 h) are folded into the first entry's in-memory `Repeat` counter and not written again, so periodic retries (15s reconciler) neither flood the log nor keep NAS disks awake
+- Log messages are written in Chinese (the users are Chinese); attribute keys stay English (`app`, `container`, `error`…) so `events.jsonl` stays stable and greppable. The log page shows Chinese labels from `attrLabels` in `server/logs.go`; add a label there when introducing a new key. Keep volatile values (temp dirs, durations) out of Info-level app messages, otherwise repeats cannot be folded
 - `Handler` is a slog tee installed in `cmd/watchcow/main.go`: every slog record becomes an entry. Add `eventlog.CategoryKey, eventlog.CategoryDocker|CategoryWeb` attributes to file a record under a category; the default is `app`
-- Docker events: `docker/eventlog.go` logs every container event (except `exec_*`) before `handleDockerEvent`
-- Web operations: `DashboardHandler.logRequests` middleware; polling endpoints (`/containers`, `/logs/entries`) are skipped, handlers add details with `noteRequest`
-- UI: `/logs` page + `/logs/entries` HTMX partial (polling, not SSE, because the app is served through fnOS CGI which may buffer streams). Sidebar lives in `web/templates/layout.tmpl`; links must stay relative
+- Docker events: `Monitor.eventLogger` (`docker/eventlog.go`) logs every container event (except `exec_*`); only start/stop/die/destroy are passed on to `handleDockerEvent`. A non-zero exit within 2 min of a `kill` event (docker stop/kill/restart) is logged as INFO, otherwise as WARN
+- Web operations: `DashboardHandler.logRequests` middleware logs through the logger given with `server.WithEventLog` (so they also reach stdout); polling endpoints (`/containers`, `/logs/entries`) are skipped, handlers add details with `noteRequest`
+- UI: `/logs` page + `/logs/entries` HTMX partial (polling, not SSE, because the app is served through fnOS CGI which may buffer streams). Polling pauses while the tab is hidden or text in the list is selected; "显示更多" raises the `limit` form field in steps of 200. Sidebar lives in `web/templates/layout.tmpl`; links must stay relative
+
+**Frontend assets (`web/css/bulma.min.css`, `web/js/htmx.min.js`)**
+- Embedded verbatim from the official builds: Bulma 1.0.4 and htmx 2.0.11 (checked 2026-12: both are the npm `latest` tags; htmx 4.x is only the `next` tag and has breaking changes, so stay on 2.x)
 
 **2. FPK Generator (`internal/fpkgen/`)**
 - `generator.go` - Main generator, extracts config from container inspection, coordinates template rendering

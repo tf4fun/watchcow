@@ -71,7 +71,7 @@ func (g *Generator) GenerateFromContainer(ctx context.Context, containerID strin
 	}
 
 	// 4. Generate all files using templates
-	slog.Info("Generating fnOS app package", "appName", config.AppName, "container", config.ContainerName)
+	slog.Info("正在生成 fnOS 应用安装包", "appName", config.AppName, "container", config.ContainerName)
 
 	data := NewTemplateData(config)
 
@@ -83,7 +83,7 @@ func (g *Generator) GenerateFromContainer(ctx context.Context, containerID strin
 		return nil, "", fmt.Errorf("failed to handle icons: %w", err)
 	}
 
-	slog.Info("Successfully generated fnOS app package", "appDir", appDir)
+	slog.Debug("fnOS 应用安装包生成成功", "appDir", appDir)
 
 	return config, appDir, nil
 }
@@ -118,7 +118,7 @@ func (g *Generator) GenerateFromConfig(config *AppConfig, appDir string) error {
 	}
 
 	// Generate all files using templates
-	slog.Info("Generating fnOS app package from config", "appName", config.AppName)
+	slog.Info("正在按面板配置生成 fnOS 应用安装包", "appName", config.AppName)
 
 	data := NewTemplateData(config)
 
@@ -130,7 +130,7 @@ func (g *Generator) GenerateFromConfig(config *AppConfig, appDir string) error {
 		return fmt.Errorf("failed to handle icons: %w", err)
 	}
 
-	slog.Info("Successfully generated fnOS app package", "appDir", appDir)
+	slog.Debug("fnOS 应用安装包生成成功", "appDir", appDir)
 	return nil
 }
 

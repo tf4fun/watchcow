@@ -54,7 +54,7 @@ func findAppcenterCLI() (string, error) {
 
 	for _, p := range paths {
 		if _, err := os.Stat(p); err == nil {
-			slog.Debug("Found appcenter-cli", "path", p)
+			slog.Debug("已找到 appcenter-cli", "path", p)
 			return p, nil
 		}
 	}
@@ -62,7 +62,7 @@ func findAppcenterCLI() (string, error) {
 	// Try PATH
 	path, err := exec.LookPath("appcenter-cli")
 	if err == nil {
-		slog.Debug("Found appcenter-cli in PATH", "path", path)
+		slog.Debug("在 PATH 中找到 appcenter-cli", "path", path)
 		return path, nil
 	}
 
@@ -72,7 +72,7 @@ func findAppcenterCLI() (string, error) {
 	if err == nil {
 		p := strings.TrimSpace(string(output))
 		if p != "" {
-			slog.Debug("Found appcenter-cli via which", "path", p)
+			slog.Debug("通过 which 找到 appcenter-cli", "path", p)
 			return p, nil
 		}
 	}
@@ -82,7 +82,7 @@ func findAppcenterCLI() (string, error) {
 
 // InstallLocal installs an application from local directory
 func (i *Installer) InstallLocal(appDir string, labels map[string]string) error {
-	slog.Info("Installing fnOS app via appcenter-cli", "appDir", appDir)
+	slog.Debug("正在通过 appcenter-cli 安装 fnOS 应用", "appDir", appDir)
 
 	volume := i.resolveInstallVolume(labels)
 	args := []string{"install-local", "--volume", volume}
@@ -108,16 +108,16 @@ func (i *Installer) InstallLocal(appDir string, labels map[string]string) error 
 
 func (i *Installer) resolveInstallVolume(labels map[string]string) string {
 	if volume := installVolumeFromLabels(labels); volume != "" {
-		slog.Info("Using install volume from label", "label", installVolumeLabel, "volume", volume)
+		slog.Info("使用标签指定的安装存储卷", "label", installVolumeLabel, "volume", volume)
 		return volume
 	}
 
 	if volume := i.defaultInstallVolume(); volume != "" {
-		slog.Info("Using default install volume from appcenter-cli", "volume", volume)
+		slog.Info("使用 appcenter-cli 的默认安装存储卷", "volume", volume)
 		return volume
 	}
 
-	slog.Info("No install volume configured, using fallback volume", "volume", fallbackInstallVolume)
+	slog.Info("未配置安装存储卷，使用默认存储卷", "volume", fallbackInstallVolume)
 	return fallbackInstallVolume
 }
 
@@ -133,7 +133,7 @@ func (i *Installer) defaultInstallVolume() string {
 	cmd := exec.Command(i.appcenterCLIPath, "default-volume")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		slog.Debug("Failed to check default install volume", "error", err, "output", strings.TrimSpace(string(output)))
+		slog.Debug("查询默认安装存储卷失败", "error", err, "output", strings.TrimSpace(string(output)))
 		return ""
 	}
 
@@ -156,7 +156,7 @@ func parseInstallVolume(output string) string {
 
 // Uninstall uninstalls an application
 func (i *Installer) Uninstall(appName string) error {
-	slog.Info("Uninstalling fnOS app", "appName", appName)
+	slog.Info("正在卸载 fnOS 应用", "appName", appName)
 
 	// First stop the app
 	stopCmd := exec.Command(i.appcenterCLIPath, "stop", appName)
@@ -177,7 +177,7 @@ func (i *Installer) Uninstall(appName string) error {
 		return i.restoreStoppedApp(appName, stopErr, fmt.Errorf("appcenter-cli reported success but %s is still installed", appName))
 	}
 
-	slog.Info("Successfully uninstalled fnOS app", "appName", appName)
+	slog.Info("fnOS 应用卸载成功", "appName", appName)
 	return nil
 }
 
@@ -192,18 +192,18 @@ func (i *Installer) restoreStoppedApp(appName string, stopErr, uninstallErr erro
 			RestoreErr:   fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output))),
 		}
 	}
-	slog.Warn("Restored app after failed uninstall", "appName", appName)
+	slog.Warn("卸载失败，已恢复应用", "appName", appName)
 	return uninstallErr
 }
 
 // StartApp starts an installed application
 func (i *Installer) StartApp(appName string) error {
 	if i.IsAppStarting(appName) {
-		slog.Info("fnOS app is already starting, skipping start", "appName", appName)
+		slog.Info("fnOS 应用正在启动，跳过", "appName", appName)
 		return nil
 	}
 
-	slog.Info("Starting fnOS app", "appName", appName)
+	slog.Info("正在启动 fnOS 应用", "appName", appName)
 
 	cmd := exec.Command(i.appcenterCLIPath, "start", appName)
 	cmd.Stdout = os.Stdout
@@ -218,7 +218,7 @@ func (i *Installer) StartApp(appName string) error {
 
 // StopApp stops an installed application
 func (i *Installer) StopApp(appName string) error {
-	slog.Info("Stopping fnOS app", "appName", appName)
+	slog.Info("正在停止 fnOS 应用", "appName", appName)
 
 	cmd := exec.Command(i.appcenterCLIPath, "stop", appName)
 	cmd.Stdout = os.Stdout
@@ -237,7 +237,7 @@ func (i *Installer) IsAppStarting(appName string) bool {
 	cmd := exec.Command(i.appcenterCLIPath, "status", appName)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		slog.Debug("Failed to check app status", "appName", appName, "error", err, "output", strings.TrimSpace(string(output)))
+		slog.Debug("检查应用状态失败", "appName", appName, "error", err, "output", strings.TrimSpace(string(output)))
 		return false
 	}
 
@@ -248,7 +248,7 @@ func (i *Installer) IsAppStarting(appName string) bool {
 func (i *Installer) IsAppInstalled(appName string) bool {
 	installed, err := i.checkAppInstalled(appName)
 	if err != nil {
-		slog.Debug("Failed to list apps", "error", err)
+		slog.Debug("获取应用列表失败", "error", err)
 		return false
 	}
 	return installed
@@ -271,7 +271,7 @@ func (i *Installer) checkAppInstalled(appName string) (bool, error) {
 			if len(parts) >= 2 {
 				installedApp := strings.TrimSpace(parts[1])
 				if installedApp == appName {
-					slog.Debug("App already installed", "appName", appName)
+					slog.Debug("应用已安装", "appName", appName)
 					return true, nil
 				}
 			}

@@ -4,11 +4,27 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/docker/docker/api/types/events"
 
 	"watchcow/internal/eventlog"
 )
+
+// stopRequestWindow is how long after a kill event (sent by docker stop,
+// docker kill, docker restart and compose down) a non-zero exit is treated
+// as requested rather than as a crash.
+const stopRequestWindow = 2 * time.Minute
+
+// drivesAppLifecycle reports whether handleDockerEvent acts on the event.
+func drivesAppLifecycle(action events.Action) bool {
+	switch action {
+	case "start", "stop", "die", "destroy":
+		return true
+	}
+	return false
+}
 
 // dockerEventDescription describes how a container event appears in the log.
 type dockerEventDescription struct {
@@ -17,9 +33,10 @@ type dockerEventDescription struct {
 }
 
 // describeDockerEvent maps a Docker container event to a log level and a
-// readable message. ok is false for events that should not be logged
-// (exec_* events fire on every health check and would drown the log).
-func describeDockerEvent(event events.Message) (desc dockerEventDescription, action string, ok bool) {
+// readable message. stopRequested tells whether a die event follows a kill
+// event for the same container. ok is false for events that should not be
+// logged (exec_* events fire on every health check and would drown the log).
+func describeDockerEvent(event events.Message, stopRequested bool) (desc dockerEventDescription, action string, ok bool) {
 	// Some actions carry a suffix, e.g. "exec_start: sh -c ..." or "health_status: healthy".
 	action = string(event.Action)
 	detail := ""
@@ -45,11 +62,16 @@ func describeDockerEvent(event events.Message) (desc dockerEventDescription, act
 		desc.Message = "容器收到终止信号"
 	case "die":
 		code := event.Actor.Attributes["exitCode"]
-		if code != "" && code != "0" {
+		switch {
+		case code == "" || code == "0":
+			desc.Message = "容器已退出"
+		case stopRequested:
+			// docker stop ends with 143 (SIGTERM) or 137 (SIGKILL after
+			// the timeout); that is the expected outcome, not a crash.
+			desc.Message = "容器已退出 (退出码 " + code + ")"
+		default:
 			desc.Level = slog.LevelWarn
 			desc.Message = "容器异常退出 (退出码 " + code + ")"
-		} else {
-			desc.Message = "容器已退出"
 		}
 	case "destroy":
 		desc.Message = "容器已删除"
@@ -78,9 +100,44 @@ func describeDockerEvent(event events.Message) (desc dockerEventDescription, act
 	return desc, action, true
 }
 
-// logDockerEvent records a Docker event in the run log.
-func logDockerEvent(event events.Message) {
-	desc, action, ok := describeDockerEvent(event)
+// dockerEventLogger records Docker events in the run log. It remembers recent
+// kill events so that the exit following a requested stop is not reported
+// as a crash.
+type dockerEventLogger struct {
+	mu    sync.Mutex
+	kills map[string]time.Time // container ID -> time of the last kill event
+}
+
+// stopRequested records kill events and, for a die event, reports (and
+// forgets) whether the container was asked to stop shortly before.
+func (l *dockerEventLogger) stopRequested(event events.Message, now time.Time) bool {
+	action, _, _ := strings.Cut(string(event.Action), ":")
+	if action != "kill" && action != "die" {
+		return false
+	}
+	id := event.Actor.ID
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if action == "kill" {
+		if l.kills == nil {
+			l.kills = make(map[string]time.Time)
+		}
+		for k, t := range l.kills {
+			if now.Sub(t) > stopRequestWindow {
+				delete(l.kills, k)
+			}
+		}
+		l.kills[id] = now
+		return false
+	}
+	t, ok := l.kills[id]
+	delete(l.kills, id)
+	return ok && now.Sub(t) <= stopRequestWindow
+}
+
+// log records a Docker event in the run log.
+func (l *dockerEventLogger) log(event events.Message) {
+	desc, action, ok := describeDockerEvent(event, l.stopRequested(event, time.Now()))
 	if !ok {
 		return
 	}

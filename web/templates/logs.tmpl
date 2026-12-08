@@ -17,7 +17,8 @@
 
             <form id="log-filter" class="log-toolbar" autocomplete="off" onsubmit="return false"
                   hx-get="logs/entries" hx-target="#log-list" hx-swap="innerHTML"
-                  hx-trigger="load, input delay:200ms, every {{.Refresh}} [document.getElementById('log-auto').checked]">
+                  hx-trigger="load, input delay:200ms, refresh, every {{.Refresh}} [watchcowLogs.canRefresh()]">
+                <input type="hidden" name="limit" id="log-limit" value="{{.Limit}}">
                 <div class="select">
                     <select name="category" aria-label="日志来源">
                         <option value=""{{if eq .Filter.Category ""}} selected{{end}}>全部来源</option>
@@ -48,5 +49,35 @@
             </div>
         </div>
     </main>
+    <script>
+        window.watchcowLogs = {
+            form: function () { return document.getElementById('log-filter'); },
+            // Poll only while auto refresh is on, the page is visible and the
+            // user is not selecting text in the list (a swap would drop it).
+            canRefresh: function () {
+                if (!document.getElementById('log-auto').checked || document.visibilityState !== 'visible') {
+                    return false;
+                }
+                var sel = window.getSelection();
+                if (sel && !sel.isCollapsed) {
+                    var list = document.getElementById('log-list');
+                    if (list.contains(sel.anchorNode) || list.contains(sel.focusNode)) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            more: function (limit) {
+                document.getElementById('log-limit').value = limit;
+                htmx.trigger(this.form(), 'refresh');
+            }
+        };
+        // Catch up right away when the page becomes visible again.
+        document.addEventListener('visibilitychange', function () {
+            if (document.visibilityState === 'visible' && document.getElementById('log-auto').checked) {
+                htmx.trigger(window.watchcowLogs.form(), 'refresh');
+            }
+        });
+    </script>
 </body>
 </html>

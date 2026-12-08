@@ -1,11 +1,15 @@
 package server
 
 import (
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
@@ -15,11 +19,10 @@ import (
 func newLogTestServer(t *testing.T) (http.Handler, *eventlog.Store) {
 	t.Helper()
 	handler, _, _ := setupTestHandler(t)
-	store := eventlog.NewStore(100, "")
-	handler.SetEventLog(store)
+	// Without WithEventLog the handler keeps its own in-memory run log.
 	r := chi.NewRouter()
 	handler.Mount(r)
-	return r, store
+	return r, handler.events
 }
 
 func doRequest(h http.Handler, method, target string, header map[string]string) *httptest.ResponseRecorder {
@@ -166,5 +169,94 @@ func TestSaveRecordsContainerName(t *testing.T) {
 	}
 	if attrs["container"] != "nginx" || attrs["status"] != "200" {
 		t.Errorf("attrs = %v", attrs)
+	}
+}
+
+func TestWithEventLogRecordsOperationsThroughLogger(t *testing.T) {
+	handler, _, _ := setupTestHandler(t)
+	store := eventlog.NewStore(100, "")
+	var console strings.Builder
+	logger := slog.New(eventlog.NewHandler(slog.NewTextHandler(&console, nil), store))
+	WithEventLog(store, logger)(handler)
+	r := chi.NewRouter()
+	handler.Mount(r)
+
+	doRequest(r, "GET", "/logs", nil)
+
+	entries, _ := store.Query(eventlog.Query{Category: eventlog.CategoryWeb})
+	if len(entries) != 1 || entries[0].Message != "打开运行日志" {
+		t.Fatalf("entries = %+v", entries)
+	}
+	if !strings.Contains(console.String(), "打开运行日志") {
+		t.Errorf("operation missing from console log: %q", console.String())
+	}
+}
+
+func TestLogEntriesShowMoreAndRepeats(t *testing.T) {
+	h, store := newLogTestServer(t)
+	for i := 0; i < logPageLimit+5; i++ {
+		store.Add(eventlog.Entry{Category: eventlog.CategoryDocker, Message: fmt.Sprintf("event %d", i)})
+	}
+	body := doRequest(h, "GET", "/logs/entries", nil).Body.String()
+	// html/template pads numbers in JS attributes with spaces.
+	if !strings.Contains(strings.ReplaceAll(body, " ", ""), fmt.Sprintf("watchcowLogs.more(%d)", 2*logPageLimit)) {
+		t.Errorf("show more button missing: %s", body[len(body)-400:])
+	}
+	body = doRequest(h, "GET", fmt.Sprintf("/logs/entries?limit=%d", 2*logPageLimit), nil).Body.String()
+	if strings.Contains(body, "watchcowLogs.more(") || !strings.Contains(body, "event 0") {
+		t.Errorf("larger limit should show everything")
+	}
+	for _, raw := range []string{"abc", "-5", "999999"} {
+		r := httptest.NewRequest("GET", "/logs/entries?limit="+raw, nil)
+		if got := logLimitFromRequest(r); got < logPageLimit || got > eventlog.DefaultCapacity {
+			t.Errorf("limit %q -> %d", raw, got)
+		}
+	}
+
+	store.Add(eventlog.Entry{Message: "retrying"})
+	store.Add(eventlog.Entry{Message: "retrying"})
+	body = doRequest(h, "GET", "/logs/entries?category=app", nil).Body.String()
+	if !strings.Contains(body, "重复 1 次") {
+		t.Errorf("repeat badge missing: %s", body)
+	}
+}
+
+func TestLogRowShowsDateForOlderEntries(t *testing.T) {
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	today := newLogRow(eventlog.Entry{Time: now.Add(-time.Hour)}, now)
+	if today.ShortDate != "" || today.Clock != "09:00:00" {
+		t.Errorf("today row = %+v", today)
+	}
+	yesterday := newLogRow(eventlog.Entry{Time: now.Add(-24 * time.Hour)}, now)
+	if yesterday.ShortDate != "12-07" {
+		t.Errorf("yesterday ShortDate = %q", yesterday.ShortDate)
+	}
+	lastYear := newLogRow(eventlog.Entry{Time: now.AddDate(-1, 0, 0)}, now)
+	if lastYear.ShortDate != "2025-12-08" {
+		t.Errorf("last year ShortDate = %q", lastYear.ShortDate)
+	}
+}
+
+func TestSearchIsCutOnCharacterBoundary(t *testing.T) {
+	q := strings.Repeat("容", 100) // 300 bytes
+	r := httptest.NewRequest("GET", "/logs/entries?q="+url.QueryEscape(q), nil)
+	f := logFilterFromRequest(r)
+	if len(f.Search) > maxLogSearchBytes || !utf8.ValidString(f.Search) {
+		t.Fatalf("search cut badly: %d bytes, valid=%v", len(f.Search), utf8.ValidString(f.Search))
+	}
+}
+
+func TestLogEntriesShowChineseAttrLabels(t *testing.T) {
+	h, store := newLogTestServer(t)
+	store.Add(eventlog.Entry{Category: eventlog.CategoryDocker, Message: "容器已启动", Attrs: []eventlog.Attr{
+		{Key: "container", Value: "nginx"},
+		{Key: "custom_key", Value: "v"},
+	}})
+	body := doRequest(h, "GET", "/logs/entries", nil).Body.String()
+	if !strings.Contains(body, `title="container">容器</span>nginx`) {
+		t.Errorf("known key should show a Chinese label: %s", body)
+	}
+	if !strings.Contains(body, `title="custom_key">custom_key</span>v`) {
+		t.Errorf("unknown key should fall back to the key: %s", body)
 	}
 }

@@ -122,6 +122,9 @@ type Monitor struct {
 	stopOnce        sync.Once
 	inventoryScanMu sync.Mutex
 
+	// Writes Docker events to the run log
+	eventLogger dockerEventLogger
+
 	// Track all container states
 	containers sync.Map // map[containerID]*ContainerState
 
@@ -230,16 +233,16 @@ func NewMonitor() (*Monitor, error) {
 	// Try to create installer (may fail if appcenter-cli not available)
 	installer, err := fpkgen.NewInstaller()
 	if err != nil {
-		slog.Warn("appcenter-cli not available, will only generate app packages", "error", err)
+		slog.Warn("未找到 appcenter-cli，仅生成应用安装包", "error", err)
 		// Continue without installer - useful for development/testing
 	} else {
-		slog.Info("Installer ready, apps will be auto-installed via appcenter-cli")
+		slog.Info("安装器就绪，将通过 appcenter-cli 自动安装应用")
 	}
 
 	labelRevisionsPath := defaultLabelRevisionsPath()
 	persistedState, err := loadPersistedMonitorState(labelRevisionsPath)
 	if err != nil {
-		slog.Warn("Failed to load applied label revisions; installed label apps will be reconciled", "path", labelRevisionsPath, "error", err)
+		slog.Warn("读取标签版本记录失败，将重新同步已安装的标签应用", "path", labelRevisionsPath, "error", err)
 		persistedState = newPersistedMonitorState()
 	}
 
@@ -510,21 +513,21 @@ func (m *Monitor) TriggerInstall(containerID string, storedConfig *StoredConfig)
 	// Get container state
 	v, ok := m.containers.Load(containerID)
 	if !ok {
-		slog.Debug("Container not found for trigger install", "id", containerID)
-		m.recordDashboardFailure(storedConfig, fmt.Errorf("container not found"))
+		slog.Debug("未找到容器，无法触发安装", "id", containerID)
+		m.recordDashboardFailure(storedConfig, fmt.Errorf("未找到容器"))
 		return
 	}
 	state := v.(*ContainerState)
 
 	// Only trigger for running containers
 	if state.State != "running" {
-		slog.Debug("Container not running, skipping trigger install", "id", containerID, "state", state.State)
+		slog.Debug("容器未运行，跳过触发安装", "id", containerID, "state", state.State)
 		return
 	}
 
 	// If already installed, uninstall first then reinstall with new config
 	if state.Installed && state.AppName != "" {
-		slog.Info("Config updated, reinstalling app", "container", state.ContainerName, "app", state.AppName)
+		slog.Info("配置已更新，正在重新安装应用", "container", state.ContainerName, "app", state.AppName)
 		if !m.queueOperation(&AppOperation{
 			Type:          "dashboard_reinstall",
 			ContainerID:   containerID,
@@ -533,12 +536,12 @@ func (m *Monitor) TriggerInstall(containerID string, storedConfig *StoredConfig)
 			Labels:        maps.Clone(state.Labels),
 			StoredConfig:  storedConfig,
 		}) {
-			m.recordDashboardFailure(storedConfig, fmt.Errorf("operation queue full"))
+			m.recordDashboardFailure(storedConfig, fmt.Errorf("操作队列已满，请重试"))
 		}
 		return
 	}
 
-	slog.Info("Triggering app install from dashboard", "container", state.ContainerName)
+	slog.Info("正在从面板触发应用安装", "container", state.ContainerName)
 	if !m.queueOperation(&AppOperation{
 		Type:          "dashboard_install",
 		ContainerID:   containerID,
@@ -546,7 +549,7 @@ func (m *Monitor) TriggerInstall(containerID string, storedConfig *StoredConfig)
 		Labels:        maps.Clone(state.Labels),
 		StoredConfig:  storedConfig,
 	}) {
-		m.recordDashboardFailure(storedConfig, fmt.Errorf("operation queue full"))
+		m.recordDashboardFailure(storedConfig, fmt.Errorf("操作队列已满，请重试"))
 	}
 }
 
@@ -632,7 +635,7 @@ func (m *Monitor) getStoredConfigForPorts(containerID, image string, ports map[s
 		if len(namedMatches) == 1 {
 			config, err := m.configProvider.MigrateLegacy(namedMatches[0].Key, currentKey)
 			if err != nil {
-				slog.Error("Failed to migrate named dashboard key", "old_key", namedMatches[0].Key, "new_key", currentKey, "error", err)
+				slog.Error("迁移按容器名的配置标识失败", "old_key", namedMatches[0].Key, "new_key", currentKey, "error", err)
 				return nil
 			}
 			return config
@@ -665,7 +668,7 @@ func (m *Monitor) getStoredConfigForPorts(containerID, image string, ports map[s
 	if matches[0].Key != currentKey {
 		config, err := m.configProvider.MigrateLegacy(matches[0].Key, currentKey)
 		if err != nil {
-			slog.Error("Failed to migrate legacy dashboard key", "old_key", matches[0].Key, "new_key", currentKey, "error", err)
+			slog.Error("迁移旧版配置标识失败", "old_key", matches[0].Key, "new_key", currentKey, "error", err)
 			return nil
 		}
 		return config
@@ -822,23 +825,23 @@ func (m *Monitor) processContainerStart(ctx context.Context, op *AppOperation) {
 
 func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOperation, forceInstall bool) {
 	if op.StoredConfig != nil && op.StoredConfig.Deleting {
-		slog.Info("Skipping apply for dashboard config pending deletion", "app", op.StoredConfig.AppName)
+		slog.Info("面板配置待删除，跳过应用", "app", op.StoredConfig.AppName)
 		return
 	}
 	if op.StoredConfig != nil && op.StoredConfig.LastError != "" && !op.StoredConfig.Pending {
-		slog.Info("Skipping dashboard config that requires user input", "app", op.StoredConfig.AppName, "error", op.StoredConfig.LastError)
+		slog.Info("面板配置需要用户处理，跳过", "app", op.StoredConfig.AppName, "error", op.StoredConfig.LastError)
 		return
 	}
 	if op.StoredConfig != nil && op.StoredConfig.Pending && !m.isCurrentPendingConfig(op.StoredConfig) {
-		slog.Info("Skipping stale dashboard config operation", "app", op.StoredConfig.AppName, "revision", op.StoredConfig.Revision)
+		slog.Info("跳过过期的面板配置操作", "app", op.StoredConfig.AppName, "revision", op.StoredConfig.Revision)
 		return
 	}
 	if op.StoredConfig != nil && !op.StoredConfig.Pending && !m.isCurrentStoredConfig(op.StoredConfig) {
-		slog.Info("Skipping stale dashboard config operation", "app", op.StoredConfig.AppName, "revision", op.StoredConfig.Revision)
+		slog.Info("跳过过期的面板配置操作", "app", op.StoredConfig.AppName, "revision", op.StoredConfig.Revision)
 		return
 	}
 	if op.StoredConfig == nil && op.LabelRevision != "" && !m.isCurrentLabelRevision(op.ContainerID, op.LabelRevision) {
-		slog.Info("Skipping stale label config operation", "container", op.ContainerName, "revision", op.LabelRevision)
+		slog.Info("跳过过期的标签配置操作", "container", op.ContainerName, "revision", op.LabelRevision)
 		return
 	}
 
@@ -849,7 +852,7 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 	} else {
 		appName = getAppNameFromLabels(op.Labels, op.ContainerName)
 		if m.labelAppHasMultipleOwners(op.ContainerID, appName) {
-			slog.Error("Skipping label app with conflicting owners; set a unique watchcow.appname", "app", appName, "container", op.ContainerName)
+			slog.Error("多个容器使用同一个标签应用名，已跳过；请设置唯一的 watchcow.appname", "app", appName, "container", op.ContainerName)
 			return
 		}
 	}
@@ -888,7 +891,7 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 		// Clear the app association from any previous container so that when the
 		// old container is later destroyed it does not uninstall the live app.
 		m.clearAppOwnership(appName, op.ContainerID)
-		slog.Info("App already installed, starting", "app", appName)
+		slog.Info("应用已安装，正在启动", "app", appName)
 		m.updateContainerState(op.ContainerID, nil, func(state *ContainerState) {
 			state.AppName = appName
 			state.Installed = true
@@ -897,20 +900,20 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 		if op.StoredConfig != nil {
 			m.registerAppFromStoredConfig(op.StoredConfig, op.ContainerID, op.ContainerName)
 			if err := m.clearLabelRevision(appName); err != nil {
-				slog.Error("Failed to clear label revision after dashboard ownership transfer", "app", appName, "error", err)
+				slog.Error("转由面板配置接管后清除标签版本记录失败", "app", appName, "error", err)
 			}
 		} else {
 			m.registerAppFromLabels(appName, op.ContainerID, op.ContainerName, op.Labels)
 			if op.LabelRevision != "" {
 				if err := m.markLabelRevisionAppliedForContainer(appName, op.LabelRevision, op.ContainerName); err != nil {
-					slog.Error("Failed to persist reused label ownership", "app", appName, "error", err)
+					slog.Error("保存标签应用归属失败", "app", appName, "error", err)
 				}
 			}
 		}
 		if m.installer != nil {
 			m.registry.UpdateStatus(appName, app.StatusInstalled)
 			if err := m.installer.StartApp(appName); err != nil {
-				slog.Error("Failed to start fnOS app", "app", appName, "error", err)
+				slog.Error("启动 fnOS 应用失败", "app", appName, "error", err)
 				m.registry.UpdateStatus(appName, app.StatusStopped)
 			} else {
 				m.registry.UpdateStatus(appName, app.StatusRunning)
@@ -941,7 +944,7 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 	}
 
 	if err != nil {
-		slog.Error("Failed to generate fnOS app", "container", op.ContainerName, "error", err)
+		slog.Error("生成 fnOS 应用失败", "container", op.ContainerName, "error", err)
 		m.recordDashboardFailure(op.StoredConfig, err)
 		return
 	}
@@ -951,29 +954,29 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 			current = m.isCurrentPendingConfig(op.StoredConfig)
 		}
 		if !current {
-			slog.Info("Discarding package generated for stale dashboard config", "app", config.AppName, "revision", op.StoredConfig.Revision)
+			slog.Info("面板配置已变更，丢弃按旧配置生成的安装包", "app", config.AppName, "revision", op.StoredConfig.Revision)
 			os.RemoveAll(appDir)
 			return
 		}
 	}
 	if op.StoredConfig == nil && op.LabelRevision != "" && !m.isCurrentLabelRevision(op.ContainerID, op.LabelRevision) {
-		slog.Info("Discarding package generated for stale label config", "app", config.AppName, "revision", op.LabelRevision)
+		slog.Info("标签配置已变更，丢弃按旧配置生成的安装包", "app", config.AppName, "revision", op.LabelRevision)
 		os.RemoveAll(appDir)
 		return
 	}
 
 	// Check if container was destroyed during generation
 	if _, exists := m.containers.Load(op.ContainerID); !exists {
-		slog.Info("Container destroyed during generation, skipping install", "container", op.ContainerName)
+		slog.Info("生成安装包期间容器已被删除，跳过安装", "container", op.ContainerName)
 		os.RemoveAll(appDir)
 		return
 	}
 
 	// Install
-	slog.Info("Installing fnOS app", "app", config.AppName)
+	slog.Info("正在安装 fnOS 应用", "app", config.AppName)
 	if m.installer != nil {
 		if err := m.installer.InstallLocal(appDir, op.Labels); err != nil {
-			slog.Error("Failed to install fnOS app", "app", config.AppName, "error", err)
+			slog.Error("安装 fnOS 应用失败", "app", config.AppName, "error", err)
 			m.recordDashboardFailure(op.StoredConfig, err)
 		} else {
 			m.clearAppOwnership(config.AppName, op.ContainerID)
@@ -986,18 +989,18 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 			if op.StoredConfig != nil {
 				if m.configProvider != nil {
 					if err := m.configProvider.MarkApplied(op.StoredConfig.Key, op.StoredConfig.Revision); err != nil {
-						slog.Error("Failed to mark dashboard config as applied", "app", config.AppName, "error", err)
+						slog.Error("标记面板配置为已应用失败", "app", config.AppName, "error", err)
 					}
 				}
 				if err := m.clearLabelRevision(config.AppName); err != nil {
-					slog.Error("Failed to clear label revision after dashboard install", "app", config.AppName, "error", err)
+					slog.Error("面板安装后清除标签版本记录失败", "app", config.AppName, "error", err)
 				}
 			} else if op.LabelRevision != "" {
 				if err := m.markLabelRevisionAppliedForContainer(config.AppName, op.LabelRevision, op.ContainerName); err != nil {
-					slog.Error("Failed to persist applied label revision", "app", config.AppName, "error", err)
+					slog.Error("保存已应用的标签版本失败", "app", config.AppName, "error", err)
 				}
 			}
-			slog.Info("Successfully installed fnOS app", "app", config.AppName)
+			slog.Info("fnOS 应用安装成功", "app", config.AppName)
 		}
 	}
 	os.RemoveAll(appDir)
@@ -1043,7 +1046,7 @@ func (m *Monitor) recordDashboardFailure(config *StoredConfig, err error) {
 		return
 	}
 	if markErr := m.configProvider.MarkFailed(config.Key, config.Revision, err.Error()); markErr != nil {
-		slog.Error("Failed to persist dashboard operation error", "app", config.AppName, "error", markErr)
+		slog.Error("保存面板操作错误失败", "app", config.AppName, "error", markErr)
 	}
 }
 
@@ -1056,7 +1059,7 @@ func (m *Monitor) recordDashboardDeleteFailure(configKey, message string) {
 		return
 	}
 	if err := m.configProvider.MarkFailed(configKey, current.Revision, message); err != nil {
-		slog.Error("Failed to persist dashboard delete error", "app", current.AppName, "error", err)
+		slog.Error("保存面板删除错误失败", "app", current.AppName, "error", err)
 	}
 }
 
@@ -1158,7 +1161,7 @@ func (m *Monitor) registerAppFromStoredConfig(storedCfg *StoredConfig, container
 	appInstance.Status = app.StatusRunning
 
 	m.registry.Register(&appInstance)
-	slog.Debug("Registered app in registry from stored config", "app", storedCfg.AppName, "entries", len(appInstance.Entries))
+	slog.Debug("已按面板配置注册应用", "app", storedCfg.AppName, "entries", len(appInstance.Entries))
 }
 
 func appEntryFromStored(entry StoredEntry, defaultIcon string) app.Entry {
@@ -1186,18 +1189,18 @@ func appEntryFromStored(entry StoredEntry, defaultIcon string) app.Entry {
 func (m *Monitor) processStop(op *AppOperation) {
 	v, exists := m.containers.Load(op.ContainerID)
 	if !exists {
-		slog.Debug("Container not tracked, skipping stop", "id", op.ContainerID)
+		slog.Debug("未跟踪该容器，跳过停止处理", "id", op.ContainerID)
 		return
 	}
 	state := v.(*ContainerState)
 	if !state.Installed {
-		slog.Debug("Container not installed, skipping stop", "id", op.ContainerID)
+		slog.Debug("容器未安装应用，跳过停止", "id", op.ContainerID)
 		return
 	}
-	slog.Info("Stopping fnOS app", "app", state.AppName)
+	slog.Info("正在停止 fnOS 应用", "app", state.AppName)
 	if m.installer != nil {
 		if err := m.installer.StopApp(state.AppName); err != nil {
-			slog.Error("Failed to stop fnOS app", "app", state.AppName, "error", err)
+			slog.Error("停止 fnOS 应用失败", "app", state.AppName, "error", err)
 			return
 		}
 		m.registry.UpdateStatus(state.AppName, app.StatusStopped)
@@ -1211,7 +1214,7 @@ func (m *Monitor) processDestroy(op *AppOperation) {
 
 	v, exists := m.containers.Load(op.ContainerID)
 	if !exists {
-		slog.Debug("Container not tracked, skipping destroy", "id", op.ContainerID)
+		slog.Debug("未跟踪该容器，跳过删除处理", "id", op.ContainerID)
 		return
 	}
 	state := v.(*ContainerState)
@@ -1220,7 +1223,7 @@ func (m *Monitor) processDestroy(op *AppOperation) {
 	wasInstalled := state.Installed
 	if wasInstalled {
 		if err := m.markPendingUninstall(appName); err != nil {
-			slog.Error("Failed to persist uninstall intent after container removal", "app", appName, "error", err)
+			slog.Error("容器删除后保存待卸载记录失败", "app", appName, "error", err)
 		}
 	}
 
@@ -1229,19 +1232,19 @@ func (m *Monitor) processDestroy(op *AppOperation) {
 
 	// Unregister from app registry
 	m.registry.Unregister(appName)
-	slog.Debug("Unregistered app from registry", "app", appName)
+	slog.Debug("已注销应用", "app", appName)
 
 	// Uninstall if was installed
 	if wasInstalled {
 		if m.installer != nil {
-			slog.Info("Uninstalling fnOS app", "app", appName)
+			slog.Info("正在卸载 fnOS 应用", "app", appName)
 			if err := m.installer.Uninstall(appName); err != nil {
-				slog.Error("Failed to uninstall fnOS app after container removal", "app", appName, "error", err)
+				slog.Error("容器删除后卸载 fnOS 应用失败", "app", appName, "error", err)
 			} else if err := m.clearLabelRevision(appName); err != nil {
-				slog.Error("Failed to clear label revision after uninstall", "app", appName, "error", err)
+				slog.Error("卸载后清除标签版本记录失败", "app", appName, "error", err)
 			}
 		} else if err := m.clearLabelRevision(appName); err != nil {
-			slog.Error("Failed to clear uninstall intent without an installer", "app", appName, "error", err)
+			slog.Error("无安装器时清除待卸载记录失败", "app", appName, "error", err)
 		}
 	}
 	m.reconcileContainerLifecycle()
@@ -1373,7 +1376,7 @@ func (m *Monitor) reconcileRemovalIntents() {
 				continue
 			}
 			if err := m.markPendingUninstall(config.AppName); err != nil {
-				slog.Error("Failed to persist orphaned dashboard app cleanup", "app", config.AppName, "error", err)
+				slog.Error("保存孤立面板应用的清理记录失败", "app", config.AppName, "error", err)
 			}
 		}
 	}
@@ -1382,7 +1385,7 @@ func (m *Monitor) reconcileRemovalIntents() {
 			continue
 		}
 		if err := m.markPendingUninstall(appName); err != nil {
-			slog.Error("Failed to persist orphaned label app cleanup", "app", appName, "error", err)
+			slog.Error("保存孤立标签应用的清理记录失败", "app", appName, "error", err)
 		}
 	}
 	for _, appName := range m.pendingUninstallApps() {
@@ -1418,7 +1421,7 @@ func (m *Monitor) queueStoredConfigOperation(containerID, containerName string, 
 		return
 	}
 	if config.LastError != "" && !config.Pending && !config.Deleting {
-		slog.Info("Waiting for dashboard input before applying blocked config", "app", config.AppName, "error", config.LastError)
+		slog.Info("配置被阻塞，等待在配置面板中处理", "app", config.AppName, "error", config.LastError)
 		return
 	}
 	op := &AppOperation{
@@ -1441,7 +1444,7 @@ func (m *Monitor) queueStoredConfigOperation(containerID, containerName string, 
 		m.recordDashboardDeleteFailure(config.Key, "操作队列已满，请重试")
 		return
 	}
-	m.recordDashboardFailure(config, fmt.Errorf("operation queue full"))
+	m.recordDashboardFailure(config, fmt.Errorf("操作队列已满，请重试"))
 }
 
 // queueOperation sends an operation to the worker (fire and forget, no wait).
@@ -1451,14 +1454,14 @@ func (m *Monitor) queueOperation(op *AppOperation) bool {
 	case m.opQueue <- op:
 		return true
 	default:
-		slog.Warn("Operation queue full, dropping operation", "type", op.Type, "app", op.AppName)
+		slog.Warn("操作队列已满，丢弃该操作", "type", op.Type, "app", op.AppName)
 		return false
 	}
 }
 
 // Start starts monitoring Docker containers
 func (m *Monitor) Start(ctx context.Context) {
-	slog.Info("Starting Docker monitor...")
+	slog.Info("正在启动 Docker 监控...")
 
 	// Start operation worker for serializing all state changes
 	go m.runOperationWorker(ctx)
@@ -1498,20 +1501,25 @@ func (m *Monitor) listenToDockerEvents(ctx context.Context) {
 			return
 		case err, ok := <-errChan:
 			if !ok {
-				m.reconnectDockerEvents(ctx, "Docker event error channel closed, reconnecting...")
+				m.reconnectDockerEvents(ctx, "Docker 事件错误通道已关闭，正在重连...")
 				return
 			}
 			if err != nil {
-				m.reconnectDockerEvents(ctx, "Docker event stream error, reconnecting...", "error", err)
+				m.reconnectDockerEvents(ctx, "Docker 事件流出错，正在重连...", "error", err)
 				return
 			}
 		case event, ok := <-eventChan:
 			if !ok {
-				m.reconnectDockerEvents(ctx, "Docker event channel closed, reconnecting...")
+				m.reconnectDockerEvents(ctx, "Docker 事件通道已关闭，正在重连...")
 				return
 			}
-			logDockerEvent(event)
-			m.handleDockerEvent(ctx, event)
+			m.eventLogger.log(event)
+			// Only lifecycle events drive app operations. Skipping the rest
+			// (notably exec_* from every health check) keeps them from
+			// waiting on inventoryScanMu during a container scan.
+			if drivesAppLifecycle(event.Action) {
+				m.handleDockerEvent(ctx, event)
+			}
 		}
 	}
 }
@@ -1544,12 +1552,12 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 
 	switch event.Action {
 	case "start":
-		slog.Debug("Container started", "container", containerName, "id", containerID)
+		slog.Debug("容器已启动", "container", containerName, "id", containerID)
 
 		// Inspect container to get full info
 		info, err := m.cli.ContainerInspect(ctx, containerID)
 		if err != nil {
-			slog.Debug("Failed to inspect container", "container", containerName, "error", err)
+			slog.Debug("获取容器详情失败", "container", containerName, "error", err)
 			return
 		}
 
@@ -1596,7 +1604,7 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 		}
 
 	case "stop", "die":
-		slog.Debug("Container stopped", "container", containerName, "id", containerID)
+		slog.Debug("容器已停止", "container", containerName, "id", containerID)
 
 		// Update state
 		m.updateContainerState(containerID, nil, func(state *ContainerState) {
@@ -1610,7 +1618,7 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 		})
 
 	case "destroy":
-		slog.Debug("Container destroyed", "container", containerName, "id", containerID)
+		slog.Debug("容器已删除", "container", containerName, "id", containerID)
 		m.updateContainerState(containerID, nil, func(state *ContainerState) {
 			state.State = "destroyed"
 		})
@@ -1773,10 +1781,10 @@ func (m *Monitor) scanContainers(ctx context.Context) bool {
 	})
 	containers, err := m.cli.ContainerList(ctx, container.ListOptions{All: true})
 	if err != nil {
-		slog.Error("Failed to list containers", "error", err)
+		slog.Error("获取容器列表失败", "error", err)
 		return false
 	}
-	slog.Info("Scanning existing containers...", "count", len(containers))
+	slog.Info("正在扫描现有容器...", "count", len(containers))
 
 	seenIDs := make(map[string]bool, len(containers))
 	for _, ctr := range containers {
@@ -1829,7 +1837,7 @@ func (m *Monitor) scanContainers(ctx context.Context) bool {
 		storedConfig := m.getStoredConfigForPorts(containerID, ctr.Image, state.Ports, state.LegacyPortOptions)
 
 		if hasLabelConfig {
-			slog.Info("Found label-configured container", "container", containerName)
+			slog.Info("发现标签配置的容器", "container", containerName)
 			previousAppName := ""
 			if storedConfig != nil {
 				previousAppName = storedConfig.AppName
@@ -1843,7 +1851,7 @@ func (m *Monitor) scanContainers(ctx context.Context) bool {
 				PreviousAppName: previousAppName,
 			})
 		} else if storedConfig != nil {
-			slog.Info("Found storage-configured container", "container", containerName)
+			slog.Info("发现面板配置的容器", "container", containerName)
 			m.queueStoredConfigOperation(containerID, containerName, ctr.Labels, storedConfig)
 		}
 	}
@@ -1886,7 +1894,7 @@ func (m *Monitor) Stop() {
 
 		if m.cli != nil {
 			if err := m.cli.Close(); err != nil {
-				slog.Warn("Error closing Docker client", "error", err)
+				slog.Warn("关闭 Docker 客户端出错", "error", err)
 			}
 		}
 	})
@@ -1905,7 +1913,7 @@ func (m *Monitor) registerAppFromConfig(config *fpkgen.AppConfig, containerID, c
 	appInstance.Status = app.StatusRunning
 
 	m.registry.Register(&appInstance)
-	slog.Debug("Registered app in registry", "app", config.AppName, "entries", len(appInstance.Entries))
+	slog.Debug("已注册应用", "app", config.AppName, "entries", len(appInstance.Entries))
 }
 
 func cloneAppEntries(entries []app.Entry) []app.Entry {
@@ -2025,7 +2033,7 @@ func (m *Monitor) registerAppFromLabels(appName, containerID, containerName stri
 	populateLegacyEntryFields(appInstance)
 
 	m.registry.Register(appInstance)
-	slog.Debug("Registered app in registry from labels", "app", appName, "entries", len(appInstance.Entries))
+	slog.Debug("已按标签注册应用", "app", appName, "entries", len(appInstance.Entries))
 }
 
 // ContainerInfo represents container information for the dashboard.
@@ -2068,7 +2076,7 @@ func (m *Monitor) TriggerUninstall(containerID, appName, configKey string) {
 		return
 	}
 
-	slog.Info("Queueing app uninstall from dashboard", "app", appName)
+	slog.Info("正在从面板提交应用卸载", "app", appName)
 
 	if !m.queueOperation(&AppOperation{
 		Type:        "dashboard_uninstall",
@@ -2087,32 +2095,32 @@ func (m *Monitor) processDashboardUninstall(op *AppOperation) {
 		return
 	}
 	if m.labelSourceOwnsApp(appName) {
-		slog.Info("Skipping dashboard uninstall because the app is owned by label config", "app", appName)
+		slog.Info("应用由标签配置接管，跳过面板卸载", "app", appName)
 		m.recordDashboardDeleteFailure(op.ConfigKey, "应用当前由 labels 配置接管，无法从 Dashboard 卸载")
 		return
 	}
 	if m.appHasActiveDesiredOwner(appName) {
-		slog.Info("Skipping dashboard uninstall because another active config owns the app", "app", appName)
+		slog.Info("应用仍被另一个活动配置使用，跳过面板卸载", "app", appName)
 		m.recordDashboardDeleteFailure(op.ConfigKey, "应用仍由另一个活动配置使用，无法卸载")
 		return
 	}
 	if op.ConfigKey != "" && m.configProvider != nil {
 		current := m.configProvider.GetByKey(op.ConfigKey)
 		if current == nil || !current.Deleting {
-			slog.Info("Skipping stale dashboard uninstall because delete intent changed", "app", appName, "key", op.ConfigKey)
+			slog.Info("删除意图已变更，跳过过期的面板卸载", "app", appName, "key", op.ConfigKey)
 			return
 		}
 	}
 
-	slog.Info("Processing dashboard uninstall", "app", appName)
+	slog.Info("正在处理面板卸载", "app", appName)
 	if err := m.markPendingUninstall(appName); err != nil {
-		slog.Error("Failed to persist dashboard uninstall intent", "app", appName, "error", err)
+		slog.Error("保存面板待卸载记录失败", "app", appName, "error", err)
 	}
 
 	// Uninstall from fnOS
 	if m.installer != nil && m.installer.IsAppInstalled(appName) {
 		if err := m.installer.Uninstall(appName); err != nil {
-			slog.Error("Dashboard uninstall failed", "app", appName, "error", err)
+			slog.Error("配置面板卸载失败", "app", appName, "error", err)
 			m.recordFailedUninstallStatus(appName, err)
 			m.recordDashboardDeleteFailure(op.ConfigKey, err.Error())
 			return
@@ -2122,7 +2130,7 @@ func (m *Monitor) processDashboardUninstall(op *AppOperation) {
 	// Unregister only after the system package is actually gone.
 	m.registry.Unregister(appName)
 	if err := m.clearLabelRevision(appName); err != nil {
-		slog.Error("Failed to clear label revision after dashboard uninstall", "app", appName, "error", err)
+		slog.Error("面板卸载后清除标签版本记录失败", "app", appName, "error", err)
 	}
 
 	// Clear installed state for any container with this app name
@@ -2140,12 +2148,12 @@ func (m *Monitor) processDashboardUninstall(op *AppOperation) {
 	})
 	if m.configProvider != nil && op.ConfigKey != "" {
 		if err := m.configProvider.CompleteDelete(appName); err != nil {
-			slog.Error("Failed to finalize dashboard config deletion", "app", appName, "error", err)
+			slog.Error("完成面板配置删除失败", "app", appName, "error", err)
 			return
 		}
 	}
 
-	slog.Info("Dashboard uninstall completed", "app", appName)
+	slog.Info("配置面板卸载已完成", "app", appName)
 }
 
 func (m *Monitor) processOrphanUninstall(op *AppOperation) {
@@ -2155,7 +2163,7 @@ func (m *Monitor) processOrphanUninstall(op *AppOperation) {
 	}
 	if m.installer != nil && m.installer.IsAppInstalled(appName) {
 		if err := m.installer.Uninstall(appName); err != nil {
-			slog.Error("Failed to uninstall orphaned fnOS app", "app", appName, "error", err)
+			slog.Error("卸载孤立 fnOS 应用失败", "app", appName, "error", err)
 			m.recordFailedUninstallStatus(appName, err)
 			return
 		}
@@ -2163,7 +2171,7 @@ func (m *Monitor) processOrphanUninstall(op *AppOperation) {
 	m.registry.Unregister(appName)
 	m.clearAppOwnership(appName, "")
 	if err := m.clearLabelRevision(appName); err != nil {
-		slog.Error("Failed to finalize orphaned app cleanup", "app", appName, "error", err)
+		slog.Error("完成孤立应用清理失败", "app", appName, "error", err)
 	}
 }
 
@@ -2221,10 +2229,10 @@ func (m *Monitor) processDashboardReinstall(ctx context.Context, op *AppOperatio
 	}
 
 	// Step 1: Uninstall the old app
-	slog.Info("Uninstalling old app for reinstall", "app", oldAppName)
+	slog.Info("正在卸载旧应用以便重新安装", "app", oldAppName)
 	if oldAppName != "" && m.installer != nil {
 		if err := m.installer.Uninstall(oldAppName); err != nil {
-			slog.Error("Cannot reinstall because uninstall failed", "app", oldAppName, "error", err)
+			slog.Error("卸载失败，无法重新安装", "app", oldAppName, "error", err)
 			m.recordFailedUninstallStatus(oldAppName, err)
 			m.recordDashboardFailure(op.StoredConfig, err)
 			return
@@ -2232,7 +2240,7 @@ func (m *Monitor) processDashboardReinstall(ctx context.Context, op *AppOperatio
 	}
 	m.registry.Unregister(oldAppName)
 	if err := m.clearLabelRevision(oldAppName); err != nil {
-		slog.Error("Failed to clear label revision after uninstall", "app", oldAppName, "error", err)
+		slog.Error("卸载后清除标签版本记录失败", "app", oldAppName, "error", err)
 	}
 
 	// The package has a single system identity. Clear every previous owner so a
@@ -2244,32 +2252,32 @@ func (m *Monitor) processDashboardReinstall(ctx context.Context, op *AppOperatio
 			current = m.isCurrentStoredConfig(op.StoredConfig)
 		}
 		if !current {
-			slog.Info("Skipping stale dashboard config after uninstall", "app", op.StoredConfig.AppName, "revision", op.StoredConfig.Revision)
+			slog.Info("卸载后跳过过期的面板配置", "app", op.StoredConfig.AppName, "revision", op.StoredConfig.Revision)
 			return
 		}
 	}
 	if op.StoredConfig == nil && op.LabelRevision != "" && !m.isCurrentLabelRevision(op.ContainerID, op.LabelRevision) {
-		slog.Info("Skipping stale label config after uninstall", "app", desiredAppName, "revision", op.LabelRevision)
+		slog.Info("卸载后跳过过期的标签配置", "app", desiredAppName, "revision", op.LabelRevision)
 		return
 	}
 	if oldAppName != desiredAppName && desiredAppName != "" && m.installer != nil && m.installer.IsAppInstalled(desiredAppName) {
-		slog.Info("Removing stale desired package before source reconciliation", "app", desiredAppName)
+		slog.Info("同步前先移除过期的应用包", "app", desiredAppName)
 		if err := m.installer.Uninstall(desiredAppName); err != nil {
-			slog.Error("Cannot reconcile because stale desired package uninstall failed", "app", desiredAppName, "error", err)
+			slog.Error("过期应用包卸载失败，无法完成同步", "app", desiredAppName, "error", err)
 			m.recordFailedUninstallStatus(desiredAppName, err)
 			m.recordDashboardFailure(op.StoredConfig, err)
 			return
 		}
 		m.registry.Unregister(desiredAppName)
 		if err := m.clearLabelRevision(desiredAppName); err != nil {
-			slog.Error("Failed to clear stale desired label revision", "app", desiredAppName, "error", err)
+			slog.Error("清除过期的标签版本记录失败", "app", desiredAppName, "error", err)
 		}
 		m.clearAppOwnership(desiredAppName, "")
 	}
 
 	// Step 2: Always regenerate and install the new config. The ordinary
 	// container-start path intentionally reuses an existing installed app.
-	slog.Info("Installing app with new config", "container", op.ContainerName)
+	slog.Info("正在按新配置安装应用", "container", op.ContainerName)
 	m.processContainerStartWithMode(ctx, op, true)
 }
 

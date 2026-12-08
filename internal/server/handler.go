@@ -51,11 +51,30 @@ type DashboardHandler struct {
 	lister  ContainerLister
 	trigger AppTrigger
 	tmpl    *template.Template
-	events  *eventlog.Store
+	events  *eventlog.Store // backs the run log page
+	logger  *slog.Logger    // records dashboard operations into events
 }
 
-// NewDashboardHandler creates a new dashboard handler.
-func NewDashboardHandler(storage *DashboardStorage, lister ContainerLister, trigger AppTrigger) (*DashboardHandler, error) {
+// DashboardOption configures a DashboardHandler.
+type DashboardOption func(*DashboardHandler)
+
+// WithEventLog makes the run log page read from store and records dashboard
+// operations through logger, which is expected to tee into store (see
+// eventlog.NewHandler) so the operations also reach the console log.
+func WithEventLog(store *eventlog.Store, logger *slog.Logger) DashboardOption {
+	return func(h *DashboardHandler) {
+		if store != nil {
+			h.events = store
+		}
+		if logger != nil {
+			h.logger = logger
+		}
+	}
+}
+
+// NewDashboardHandler creates a new dashboard handler. Without WithEventLog
+// it keeps its own in-memory run log.
+func NewDashboardHandler(storage *DashboardStorage, lister ContainerLister, trigger AppTrigger, opts ...DashboardOption) (*DashboardHandler, error) {
 	// Parse templates from embedded FS
 	funcMap := template.FuncMap{
 		"js":        template.JSEscapeString,
@@ -87,21 +106,22 @@ func NewDashboardHandler(storage *DashboardStorage, lister ContainerLister, trig
 		}
 	}
 
-	return &DashboardHandler{
+	h := &DashboardHandler{
 		storage: storage,
 		lister:  lister,
 		trigger: trigger,
 		tmpl:    tmpl,
-		events:  eventlog.NewStore(eventlog.DefaultCapacity, ""),
-	}, nil
-}
-
-// SetEventLog sets the store that backs the run log page and receives
-// dashboard operations. It must be called before the handler serves requests.
-func (h *DashboardHandler) SetEventLog(store *eventlog.Store) {
-	if store != nil {
-		h.events = store
 	}
+	for _, opt := range opts {
+		opt(h)
+	}
+	if h.events == nil {
+		h.events = eventlog.NewStore(eventlog.DefaultCapacity, "")
+	}
+	if h.logger == nil {
+		h.logger = slog.New(eventlog.NewHandler(slog.Default().Handler(), h.events))
+	}
+	return h, nil
 }
 
 // Mount registers the dashboard routes on the given router.
@@ -292,7 +312,7 @@ func (h *DashboardHandler) handleDashboard(w http.ResponseWriter, r *http.Reques
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := h.tmpl.ExecuteTemplate(w, "dashboard", data); err != nil {
-		slog.Error("Failed to render dashboard", "error", err)
+		slog.Error("渲染配置面板失败", "error", err)
 	}
 }
 
@@ -318,7 +338,7 @@ func (h *DashboardHandler) handleContainerList(w http.ResponseWriter, r *http.Re
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := h.tmpl.ExecuteTemplate(w, "container_list", data); err != nil {
-		slog.Error("Failed to render container list", "error", err)
+		slog.Error("渲染容器列表失败", "error", err)
 	}
 }
 
@@ -367,7 +387,7 @@ func (h *DashboardHandler) handleContainerForm(w http.ResponseWriter, r *http.Re
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := h.tmpl.ExecuteTemplate(w, "container_form", data); err != nil {
-		slog.Error("Failed to render container form", "error", err)
+		slog.Error("渲染容器配置表单失败", "error", err)
 	}
 }
 
@@ -430,15 +450,15 @@ func (h *DashboardHandler) handleContainerSave(w http.ResponseWriter, r *http.Re
 		switch {
 		case err == nil:
 			defer file.Close()
-			slog.Debug("Icon file received", "filename", header.Filename, "size", header.Size)
+			slog.Debug("已收到图标文件", "filename", header.Filename, "size", header.Size)
 			uploadedIcon, err = h.processIcon(file)
 			if err != nil {
-				slog.Warn("Failed to process icon", "error", err)
+				slog.Warn("处理图标失败", "error", err)
 				h.renderError(w, http.StatusBadRequest, "图标文件无效")
 				return
 			}
 		case err != http.ErrMissingFile:
-			slog.Warn("Failed to read icon upload", "error", err)
+			slog.Warn("读取上传的图标失败", "error", err)
 			h.renderError(w, http.StatusBadRequest, "读取图标失败")
 			return
 		}
@@ -504,7 +524,7 @@ func (h *DashboardHandler) handleContainerSave(w http.ResponseWriter, r *http.Re
 				break
 			}
 		}
-		slog.Debug("Icon processed successfully", "base64_len", len(uploadedIcon))
+		slog.Debug("图标处理成功", "base64_len", len(uploadedIcon))
 	}
 	// Saving cancels any previous delete intent and acknowledges the last error;
 	// content changes below will schedule a fresh apply.
@@ -522,12 +542,12 @@ func (h *DashboardHandler) handleContainerSave(w http.ResponseWriter, r *http.Re
 
 	// Save
 	if err := h.storage.Replace(container.LegacyConfigKeys, config); err != nil {
-		slog.Error("Failed to save config", "key", key, "error", err)
+		slog.Error("保存配置失败", "key", key, "error", err)
 		h.renderError(w, http.StatusInternalServerError, "保存配置失败")
 		return
 	}
 
-	slog.Info("Saved container config", "key", key, "appname", config.AppName, "has_icon", config.IconBase64 != "", "content_changed", contentChanged, "retry", retryApply)
+	slog.Info("已保存容器配置", "key", key, "appname", config.AppName, "has_icon", config.IconBase64 != "", "content_changed", contentChanged, "retry", retryApply)
 
 	// Trigger installation for new content or an explicit retry/cancel-delete save.
 	if applyNeeded && h.trigger != nil {
@@ -586,12 +606,12 @@ func (h *DashboardHandler) handleContainerDelete(w http.ResponseWriter, r *http.
 		return
 	}
 	if err := h.storage.MarkDeleting(deleteKeys); err != nil {
-		slog.Error("Failed to persist delete intent", "key", container.ConfigKey, "error", err)
+		slog.Error("保存待删除记录失败", "key", container.ConfigKey, "error", err)
 		h.renderError(w, http.StatusInternalServerError, "提交删除操作失败")
 		return
 	}
 
-	slog.Info("Queued container config deletion", "key", container.ConfigKey)
+	slog.Info("已提交容器配置删除", "key", container.ConfigKey)
 
 	if h.trigger != nil {
 		for appName, key := range appKeys {

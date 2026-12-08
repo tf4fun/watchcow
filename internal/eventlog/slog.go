@@ -16,7 +16,12 @@ const CategoryKey = "category"
 type Handler struct {
 	next   slog.Handler
 	store  *Store
-	attrs  []slog.Attr
+	attrs  []groupedAttr // from WithAttrs, with the groups open at that time
+	groups []string      // groups opened by WithGroup
+}
+
+type groupedAttr struct {
+	attr   slog.Attr
 	groups []string
 }
 
@@ -38,14 +43,11 @@ func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 		Category: CategoryApp,
 		Message:  r.Message,
 	}
-	add := func(a slog.Attr, groups []string) {
-		collect(&entry, a, groups)
-	}
-	for _, a := range h.attrs {
-		add(a, nil)
+	for _, ga := range h.attrs {
+		collect(&entry, ga.attr, ga.groups)
 	}
 	r.Attrs(func(a slog.Attr) bool {
-		add(a, h.groups)
+		collect(&entry, a, h.groups)
 		return true
 	})
 	// Blank spacer lines are useful on the console but meaningless in the log.
@@ -59,7 +61,10 @@ func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	clone := *h
 	clone.next = h.next.WithAttrs(attrs)
-	clone.attrs = append(append([]slog.Attr(nil), h.attrs...), attrs...)
+	clone.attrs = append([]groupedAttr(nil), h.attrs...)
+	for _, a := range attrs {
+		clone.attrs = append(clone.attrs, groupedAttr{attr: a, groups: h.groups})
+	}
 	return &clone
 }
 

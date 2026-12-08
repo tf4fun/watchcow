@@ -891,6 +891,24 @@ body.dashboard-shell {
     font-variant-numeric: tabular-nums;
 }
 
+.log-date {
+    display: block;
+    font-size: 11px;
+    line-height: 1.3;
+}
+
+.log-repeat {
+    margin-left: 6px;
+    padding: 0 6px;
+    border-radius: 4px;
+    background: var(--wc-warning-soft);
+    color: var(--wc-warning);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 19px;
+    white-space: nowrap;
+}
+
 .log-level,
 .log-source {
     justify-self: start;
@@ -975,6 +993,10 @@ body.dashboard-shell {
 }
 
 .log-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
     margin: 0;
     padding: 10px 16px;
     background: var(--wc-surface-muted);
