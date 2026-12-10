@@ -225,31 +225,6 @@ func TestRetentionDeletesOldSegments(t *testing.T) {
 	}
 }
 
-func TestLegacyFilesAreImported(t *testing.T) {
-	base := t.TempDir()
-	line := func(id int, msg string) string {
-		return fmt.Sprintf(`{"id":%d,"time":"%s","level":"INFO","category":"app","msg":"%s"}`+"\n", id, time.Now().UTC().Format(time.RFC3339Nano), msg)
-	}
-	older := filepath.Join(base, "events.jsonl.1")
-	current := filepath.Join(base, "events.jsonl")
-	os.WriteFile(older, []byte(line(1, "a")+line(2, "b")), 0o644)
-	os.WriteFile(current, []byte(line(3, "c")), 0o644)
-
-	s := NewStore(filepath.Join(base, "logs"), older, current)
-	defer s.Close()
-	if p := s.Query(Query{}); p.Total != 3 || p.Entries[0].Message != "c" {
-		t.Fatalf("imported entries: %+v", p.Entries)
-	}
-	for _, path := range []string{older, current} {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Fatalf("%s left behind: %v", path, err)
-		}
-	}
-	if e := s.Add(Entry{Message: "d"}); e.ID != 4 {
-		t.Fatalf("next ID = %d, want 4", e.ID)
-	}
-}
-
 func TestHandlerRoutesCategoryAndAttrs(t *testing.T) {
 	store := NewStore("")
 	var out bytes.Buffer

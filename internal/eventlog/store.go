@@ -11,9 +11,7 @@ package eventlog
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -97,10 +95,8 @@ type Store struct {
 	maxSegment int64
 }
 
-// NewStore opens the log in dir, creating it if needed. Files listed in
-// legacy (the single-file log of earlier versions) are moved into dir as
-// segments first, so their entries stay visible and their IDs are continued.
-func NewStore(dir string, legacy ...string) *Store {
+// NewStore opens the log in dir, creating it if needed.
+func NewStore(dir string) *Store {
 	s := &Store{
 		dir:        dir,
 		nextID:     1,
@@ -116,9 +112,6 @@ func NewStore(dir string, legacy ...string) *Store {
 		fmt.Fprintf(os.Stderr, "eventlog: cannot create %s, keeping the log in memory: %v\n", dir, err)
 		s.dir = ""
 		return s
-	}
-	for _, path := range legacy {
-		s.importLegacy(path)
 	}
 	s.nextID = s.lastID() + 1
 	s.prune(s.now())
@@ -339,37 +332,6 @@ func (s *Store) lastID() uint64 {
 		}
 	}
 	return 0
-}
-
-// importLegacy moves a log file of an earlier version into the directory,
-// named after its first entry. Files that hold no entry are removed.
-func (s *Store) importLegacy(path string) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			fmt.Fprintf(os.Stderr, "eventlog: reading %s: %v\n", path, err)
-		}
-		return
-	}
-	var first uint64
-	forEachLine(data, func(line []byte) {
-		if id := lineID(line); id > 0 && (first == 0 || id < first) && json.Valid(line) {
-			first = id
-		}
-	})
-	if first == 0 {
-		os.Remove(path)
-		return
-	}
-	target := filepath.Join(s.dir, segmentName(first))
-	if _, err := os.Stat(target); err == nil {
-		os.Remove(path) // imported before; the old copy is stale
-		return
-	}
-	if err := os.Rename(path, target); err != nil {
-		fmt.Fprintf(os.Stderr, "eventlog: moving %s into %s: %v\n", path, s.dir, err)
-		return
-	}
 }
 
 func forEachLine(data []byte, fn func(line []byte)) {
