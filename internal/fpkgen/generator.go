@@ -11,9 +11,9 @@ import (
 	"strconv"
 	"strings"
 
-	dockercontainer "github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
-	"github.com/docker/go-connections/nat"
+	dockercontainer "github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 
 	"watchcow/internal/app"
 )
@@ -26,7 +26,7 @@ type Generator struct {
 
 // NewGenerator creates a new application generator
 func NewGenerator() (*Generator, error) {
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Docker client: %w", err)
 	}
@@ -48,10 +48,11 @@ func NewGenerator() (*Generator, error) {
 // Returns the config, temp directory path (caller should clean up after install)
 func (g *Generator) GenerateFromContainer(ctx context.Context, containerID string) (*AppConfig, string, error) {
 	// 1. Inspect container for full details
-	container, err := g.dockerClient.ContainerInspect(ctx, containerID)
+	inspect, err := g.dockerClient.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to inspect container: %w", err)
 	}
+	container := inspect.Container
 
 	// 2. Extract configuration from container
 	config, err := g.extractConfig(&container)
@@ -336,7 +337,7 @@ func extractFirstPort(container *dockercontainer.InspectResponse) string {
 		return ""
 	}
 
-	ports := make([]nat.Port, 0, len(container.HostConfig.PortBindings))
+	ports := make([]network.Port, 0, len(container.HostConfig.PortBindings))
 	for port := range container.HostConfig.PortBindings {
 		if port.Proto() != "tcp" {
 			continue
@@ -344,18 +345,18 @@ func extractFirstPort(container *dockercontainer.InspectResponse) string {
 		ports = append(ports, port)
 	}
 	sort.Slice(ports, func(i, j int) bool {
-		if ports[i].Int() != ports[j].Int() {
-			return ports[i].Int() < ports[j].Int()
+		if ports[i].Num() != ports[j].Num() {
+			return ports[i].Num() < ports[j].Num()
 		}
 		return ports[i].Proto() < ports[j].Proto()
 	})
 	for _, port := range ports {
-		bindings := append([]nat.PortBinding(nil), container.HostConfig.PortBindings[port]...)
+		bindings := append([]network.PortBinding(nil), container.HostConfig.PortBindings[port]...)
 		sort.Slice(bindings, func(i, j int) bool {
 			if bindings[i].HostPort != bindings[j].HostPort {
 				return lessNumericPort(bindings[i].HostPort, bindings[j].HostPort)
 			}
-			return bindings[i].HostIP < bindings[j].HostIP
+			return bindings[i].HostIP.Compare(bindings[j].HostIP) < 0
 		})
 		for _, binding := range bindings {
 			if binding.HostPort != "" {

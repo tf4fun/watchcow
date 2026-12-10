@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,8 +12,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/go-connections/nat"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
 
 	"watchcow/internal/app"
 	"watchcow/internal/fpkgen"
@@ -377,9 +378,9 @@ func TestFirstHostPortUsesStableContainerPortOrder(t *testing.T) {
 }
 
 func TestExtractPortsKeepsTCPMappingWhenUDPUsesSamePort(t *testing.T) {
-	portMap := nat.PortMap{
-		nat.Port("53/tcp"): {{HostPort: "1053"}},
-		nat.Port("53/udp"): {{HostPort: "2053"}},
+	portMap := network.PortMap{
+		network.MustParsePort("53/tcp"): {{HostPort: "1053"}},
+		network.MustParsePort("53/udp"): {{HostPort: "2053"}},
 	}
 	identityPorts, ports := extractPortMappings(portMap)
 	if !reflect.DeepEqual(ports, map[string]string{"53": "1053"}) {
@@ -391,16 +392,16 @@ func TestExtractPortsKeepsTCPMappingWhenUDPUsesSamePort(t *testing.T) {
 }
 
 func TestPortExtractionUsesSameBindingForEventsAndScan(t *testing.T) {
-	portMap := nat.PortMap{
-		nat.Port("8080/tcp"): {
-			{HostIP: "::", HostPort: "28080"},
-			{HostIP: "0.0.0.0", HostPort: "18080"},
+	portMap := network.PortMap{
+		network.MustParsePort("8080/tcp"): {
+			{HostIP: netip.MustParseAddr("::"), HostPort: "28080"},
+			{HostIP: netip.MustParseAddr("0.0.0.0"), HostPort: "18080"},
 		},
 	}
 	_, eventPorts := extractPortMappings(portMap)
-	_, scanPorts := extractSummaryPortMappings([]container.Port{
-		{IP: "::", PrivatePort: 8080, PublicPort: 28080, Type: "tcp"},
-		{IP: "0.0.0.0", PrivatePort: 8080, PublicPort: 18080, Type: "tcp"},
+	_, scanPorts := extractSummaryPortMappings([]container.PortSummary{
+		{IP: netip.MustParseAddr("::"), PrivatePort: 8080, PublicPort: 28080, Type: "tcp"},
+		{IP: netip.MustParseAddr("0.0.0.0"), PrivatePort: 8080, PublicPort: 18080, Type: "tcp"},
 	})
 	if !reflect.DeepEqual(eventPorts, map[string]string{"8080": "18080"}) || !reflect.DeepEqual(scanPorts, eventPorts) {
 		t.Errorf("event ports %v and scan ports %v chose different bindings", eventPorts, scanPorts)
@@ -691,8 +692,8 @@ func TestDashboardUninstallCompletesDurableDeleteOnlyAfterSuccess(t *testing.T) 
 }
 
 func TestProtocolQualifiedIdentityDistinguishesSinglePortProtocol(t *testing.T) {
-	tcp, _ := extractPortMappings(nat.PortMap{nat.Port("53/tcp"): {{HostPort: "1053"}}})
-	udp, _ := extractPortMappings(nat.PortMap{nat.Port("53/udp"): {{HostPort: "1053"}}})
+	tcp, _ := extractPortMappings(network.PortMap{network.MustParsePort("53/tcp"): {{HostPort: "1053"}}})
+	udp, _ := extractPortMappings(network.PortMap{network.MustParsePort("53/udp"): {{HostPort: "1053"}}})
 	if makeContainerKey("dns:latest", tcp) == makeContainerKey("dns:latest", udp) {
 		t.Fatalf("TCP and UDP identity keys collided: tcp=%v udp=%v", tcp, udp)
 	}

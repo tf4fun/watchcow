@@ -2,13 +2,14 @@ package fpkgen
 
 import (
 	"encoding/json"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	dockercontainer "github.com/docker/docker/api/types/container"
-	"github.com/docker/go-connections/nat"
+	dockercontainer "github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
 
 	"watchcow/internal/app"
 )
@@ -16,7 +17,7 @@ import (
 func TestExtractConfigRejectsUnsafeExplicitAppName(t *testing.T) {
 	generator := &Generator{}
 	container := &dockercontainer.InspectResponse{
-		ContainerJSONBase: &dockercontainer.ContainerJSONBase{Name: "/test"},
+		Name: "/test",
 		Config: &dockercontainer.Config{
 			Labels: map[string]string{"watchcow.appname": "unsafe/name"},
 		},
@@ -31,11 +32,9 @@ func TestExtractConfigRejectsUnsafeExplicitAppName(t *testing.T) {
 func TestExtractConfigEnforcesExplicitAppNameLength(t *testing.T) {
 	newContainer := func(appName string) *dockercontainer.InspectResponse {
 		return &dockercontainer.InspectResponse{
-			ContainerJSONBase: &dockercontainer.ContainerJSONBase{
-				ID: "1234567890abcdef", Name: "/test",
-				HostConfig: &dockercontainer.HostConfig{},
-			},
-			Config: &dockercontainer.Config{Labels: map[string]string{"watchcow.appname": appName}},
+			ID: "1234567890abcdef", Name: "/test",
+			HostConfig: &dockercontainer.HostConfig{},
+			Config:     &dockercontainer.Config{Labels: map[string]string{"watchcow.appname": appName}},
 		}
 	}
 
@@ -58,11 +57,9 @@ func TestExtractConfigEnforcesExplicitAppNameLength(t *testing.T) {
 func TestExtractConfigBoundsIssue39DefaultLabelAppName(t *testing.T) {
 	generator := &Generator{}
 	container := &dockercontainer.InspectResponse{
-		ContainerJSONBase: &dockercontainer.ContainerJSONBase{
-			ID: "1234567890abcdef", Name: "/beecount-beecount-cloud-1",
-			HostConfig: &dockercontainer.HostConfig{},
-		},
-		Config: &dockercontainer.Config{Labels: map[string]string{"watchcow.enable": "true"}},
+		ID: "1234567890abcdef", Name: "/beecount-beecount-cloud-1",
+		HostConfig: &dockercontainer.HostConfig{},
+		Config:     &dockercontainer.Config{Labels: map[string]string{"watchcow.enable": "true"}},
 	}
 
 	config, err := generator.extractConfig(container)
@@ -77,10 +74,8 @@ func TestExtractConfigBoundsIssue39DefaultLabelAppName(t *testing.T) {
 func TestExtractConfigSupportsHostNetworkWithExplicitServicePort(t *testing.T) {
 	generator := &Generator{}
 	container := &dockercontainer.InspectResponse{
-		ContainerJSONBase: &dockercontainer.ContainerJSONBase{
-			ID: "1234567890abcdef", Name: "/host-app",
-			HostConfig: &dockercontainer.HostConfig{NetworkMode: "host"},
-		},
+		ID: "1234567890abcdef", Name: "/host-app",
+		HostConfig: &dockercontainer.HostConfig{NetworkMode: "host"},
 		Config: &dockercontainer.Config{
 			Image: "example/host-app:latest",
 			Labels: map[string]string{
@@ -141,13 +136,11 @@ func TestValidateAppNameEnforcesFnpackLengthBounds(t *testing.T) {
 
 func TestExtractFirstPortUsesStableContainerPortOrder(t *testing.T) {
 	container := &dockercontainer.InspectResponse{
-		ContainerJSONBase: &dockercontainer.ContainerJSONBase{
-			HostConfig: &dockercontainer.HostConfig{
-				PortBindings: nat.PortMap{
-					nat.Port("10000/tcp"): {{HostPort: "110000"}},
-					nat.Port("3000/tcp"):  {{HostPort: "13000"}},
-					nat.Port("53/udp"):    {{HostPort: "2053"}},
-				},
+		HostConfig: &dockercontainer.HostConfig{
+			PortBindings: network.PortMap{
+				network.MustParsePort("10000/tcp"): {{HostPort: "110000"}},
+				network.MustParsePort("3000/tcp"):  {{HostPort: "13000"}},
+				network.MustParsePort("53/udp"):    {{HostPort: "2053"}},
 			},
 		},
 	}
@@ -159,11 +152,9 @@ func TestExtractFirstPortUsesStableContainerPortOrder(t *testing.T) {
 
 func TestExtractFirstPortIgnoresUDPOnlyBindings(t *testing.T) {
 	container := &dockercontainer.InspectResponse{
-		ContainerJSONBase: &dockercontainer.ContainerJSONBase{
-			HostConfig: &dockercontainer.HostConfig{
-				PortBindings: nat.PortMap{
-					nat.Port("53/udp"): {{HostPort: "2053"}},
-				},
+		HostConfig: &dockercontainer.HostConfig{
+			PortBindings: network.PortMap{
+				network.MustParsePort("53/udp"): {{HostPort: "2053"}},
 			},
 		},
 	}
@@ -175,13 +166,11 @@ func TestExtractFirstPortIgnoresUDPOnlyBindings(t *testing.T) {
 
 func TestExtractFirstPortChoosesBindingDeterministically(t *testing.T) {
 	container := &dockercontainer.InspectResponse{
-		ContainerJSONBase: &dockercontainer.ContainerJSONBase{
-			HostConfig: &dockercontainer.HostConfig{
-				PortBindings: nat.PortMap{
-					nat.Port("8080/tcp"): {
-						{HostIP: "::", HostPort: "28080"},
-						{HostIP: "0.0.0.0", HostPort: "18080"},
-					},
+		HostConfig: &dockercontainer.HostConfig{
+			PortBindings: network.PortMap{
+				network.MustParsePort("8080/tcp"): {
+					{HostIP: netip.MustParseAddr("::"), HostPort: "28080"},
+					{HostIP: netip.MustParseAddr("0.0.0.0"), HostPort: "18080"},
 				},
 			},
 		},
