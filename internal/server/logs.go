@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	logPageLimit      = 200
+	logPageSize       = 100
 	logRefreshEvery   = "3s"
 	maxLogSearchBytes = 200
 )
@@ -186,21 +186,20 @@ func cutUTF8(s string, max int) string {
 	return s[:max]
 }
 
-// logLimitFromRequest returns how many entries to show: logPageLimit by
-// default, raised in logPageLimit steps by "show more", capped at what the
-// store keeps.
-func logLimitFromRequest(r *http.Request) int {
-	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
-	if err != nil || limit < logPageLimit {
-		return logPageLimit
+// logCursorFromRequest returns the page position: the ID the page lies
+// before or after, or zeros for the newest page.
+func logCursorFromRequest(r *http.Request) (before, after uint64) {
+	before, _ = strconv.ParseUint(r.URL.Query().Get("before"), 10, 64)
+	after, _ = strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
+	if before > 0 {
+		after = 0
 	}
-	return min(limit, eventlog.DefaultCapacity)
+	return before, after
 }
 
 type logsPageData struct {
 	pageData
 	Filter  logFilter
-	Limit   int
 	Refresh string
 }
 
@@ -214,11 +213,14 @@ type logRow struct {
 }
 
 type logListData struct {
-	Rows      []logRow
-	Total     int
-	Shown     int
-	NextLimit int // limit for "show more"; 0 when everything is shown
-	Filtered  bool
+	Rows     []logRow
+	Total    int    // matching entries in the retention period
+	From, To int    // 1-based positions of the rows among the matches
+	Newer    bool   // newer matches exist; false means this is the newest page
+	Older    bool   // older matches exist
+	FirstID  uint64 // newest row, for the "newer" page
+	LastID   uint64 // oldest row, for the "older" page
+	Filtered bool
 }
 
 // logAttr is an entry attribute with a Chinese label for display. Keys stay
@@ -316,7 +318,6 @@ func (h *DashboardHandler) handleLogs(w http.ResponseWriter, r *http.Request) {
 	data := logsPageData{
 		pageData: base,
 		Filter:   logFilterFromRequest(r),
-		Limit:    logLimitFromRequest(r),
 		Refresh:  logRefreshEvery,
 	}
 
@@ -329,28 +330,34 @@ func (h *DashboardHandler) handleLogs(w http.ResponseWriter, r *http.Request) {
 // handleLogEntries renders the log list partial (HTMX).
 func (h *DashboardHandler) handleLogEntries(w http.ResponseWriter, r *http.Request) {
 	filter := logFilterFromRequest(r)
-	limit := logLimitFromRequest(r)
-	entries, total := h.events.Query(eventlog.Query{
+	before, after := logCursorFromRequest(r)
+	page := h.events.Query(eventlog.Query{
 		Category: filter.Category,
 		MinLevel: filter.Level,
 		Search:   filter.Search,
-		Limit:    limit,
+		Before:   before,
+		After:    after,
+		Limit:    logPageSize,
 	})
 
 	now := time.Now()
-	rows := make([]logRow, len(entries))
-	for i, e := range entries {
+	rows := make([]logRow, len(page.Entries))
+	for i, e := range page.Entries {
 		rows[i] = newLogRow(e, now)
 	}
 
 	data := logListData{
 		Rows:     rows,
-		Total:    total,
-		Shown:    len(rows),
+		Total:    page.Total,
+		Newer:    page.Newer,
+		Older:    page.Older,
 		Filtered: filter != logFilter{},
 	}
-	if total > len(rows) {
-		data.NextLimit = min(limit+logPageLimit, eventlog.DefaultCapacity)
+	if len(rows) > 0 {
+		data.From = page.Offset + 1
+		data.To = page.Offset + len(rows)
+		data.FirstID = page.Entries[0].ID
+		data.LastID = page.Entries[len(rows)-1].ID
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

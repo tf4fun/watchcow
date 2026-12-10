@@ -18,7 +18,8 @@
             <form id="log-filter" class="log-toolbar" autocomplete="off" onsubmit="return false"
                   hx-get="logs/entries" hx-target="#log-list" hx-swap="innerHTML"
                   hx-trigger="load, input delay:200ms, refresh, every {{.Refresh}} [watchcowLogs.canRefresh()]">
-                <input type="hidden" name="limit" id="log-limit" value="{{.Limit}}">
+                <input type="hidden" name="before" id="log-before" value="">
+                <input type="hidden" name="after" id="log-after" value="">
                 <div class="select">
                     <select name="category" aria-label="日志来源">
                         <option value=""{{if eq .Filter.Category ""}} selected{{end}}>全部来源</option>
@@ -54,8 +55,12 @@
             form: function () { return document.getElementById('log-filter'); },
             // Poll only while auto refresh is on, the page is visible and the
             // user is not selecting text in the list (a swap would drop it).
+            // Older pages stay put; only the newest page follows new entries.
+            atNewest: function () {
+                return !document.getElementById('log-before').value && !document.getElementById('log-after').value;
+            },
             canRefresh: function () {
-                if (!document.getElementById('log-auto').checked || document.visibilityState !== 'visible') {
+                if (!this.atNewest() || !document.getElementById('log-auto').checked || document.visibilityState !== 'visible') {
                     return false;
                 }
                 var sel = window.getSelection();
@@ -67,14 +72,31 @@
                 }
                 return true;
             },
-            more: function (limit) {
-                document.getElementById('log-limit').value = limit;
+            page: function (before, after) {
+                document.getElementById('log-before').value = before || '';
+                document.getElementById('log-after').value = after || '';
                 htmx.trigger(this.form(), 'refresh');
+                document.getElementById('log-list').scrollIntoView({block: 'start'});
             }
         };
+        // Changing a filter starts again from the newest entries.
+        window.watchcowLogs.form().addEventListener('input', function () {
+            document.getElementById('log-before').value = '';
+            document.getElementById('log-after').value = '';
+        });
+        // Paging forward onto the newest entries resumes auto refresh.
+        document.body.addEventListener('htmx:afterSwap', function (evt) {
+            if (evt.detail.target.id !== 'log-list') {
+                return;
+            }
+            if (evt.detail.target.querySelector('[data-newest]')) {
+                document.getElementById('log-before').value = '';
+                document.getElementById('log-after').value = '';
+            }
+        });
         // Catch up right away when the page becomes visible again.
         document.addEventListener('visibilitychange', function () {
-            if (document.visibilityState === 'visible' && document.getElementById('log-auto').checked) {
+            if (document.visibilityState === 'visible' && document.getElementById('log-auto').checked && window.watchcowLogs.atNewest()) {
                 htmx.trigger(window.watchcowLogs.form(), 'refresh');
             }
         });

@@ -116,7 +116,7 @@ func NewDashboardHandler(storage *DashboardStorage, lister ContainerLister, trig
 		opt(h)
 	}
 	if h.events == nil {
-		h.events = eventlog.NewStore(eventlog.DefaultCapacity, "")
+		h.events = eventlog.NewStore("")
 	}
 	if h.logger == nil {
 		h.logger = slog.New(eventlog.NewHandler(slog.Default().Handler(), h.events))

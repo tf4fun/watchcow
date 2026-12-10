@@ -20,11 +20,15 @@ import (
 const fallbackSocketPath = "/tmp/watchcow/watchcow.sock"
 
 // getEventLogPath returns where the run log is persisted so it survives restarts.
-func getEventLogPath() string {
+// getEventLogDir returns where the run log keeps its segment files, plus the
+// single log files of earlier versions to import from.
+func getEventLogDir() (dir string, legacy []string) {
+	base := "/tmp/watchcow"
 	if pkgVar := os.Getenv("TRIM_PKGVAR"); pkgVar != "" {
-		return filepath.Join(pkgVar, "events.jsonl")
+		base = pkgVar
 	}
-	return "/tmp/watchcow/events.jsonl"
+	old := filepath.Join(base, "events.jsonl")
+	return filepath.Join(base, "logs"), []string{old + ".1", old}
 }
 
 // getDefaultSocketPath returns socket path based on environment
@@ -78,7 +82,8 @@ func runServerMode(socketPath string, debug bool) {
 		Level: logLevel,
 	}
 	// Tee every log record into the run log shown on the dashboard's log page.
-	eventStore := eventlog.NewStore(eventlog.DefaultCapacity, getEventLogPath())
+	logDir, legacyLogs := getEventLogDir()
+	eventStore := eventlog.NewStore(logDir, legacyLogs...)
 	defer eventStore.Close()
 	logHandler := eventlog.NewHandler(slog.NewTextHandler(os.Stdout, opts), eventStore)
 	logger := slog.New(logHandler)
