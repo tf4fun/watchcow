@@ -111,7 +111,7 @@ func TestDashboardOperationsAreLogged(t *testing.T) {
 	doRequest(h, "GET", "/logs/entries", nil)
 	doRequest(h, "GET", "/", map[string]string{"HX-Request": "true"})
 
-	entries, _ := store.Query(eventlog.Query{Category: eventlog.CategoryWeb})
+	entries := store.Query(eventlog.Query{Category: eventlog.CategoryWeb}).Entries
 	if len(entries) != 2 {
 		t.Fatalf("logged %d web entries, want 2: %+v", len(entries), entries)
 	}
@@ -130,7 +130,7 @@ func TestSaveAndMissingContainerAreLogged(t *testing.T) {
 		t.Fatalf("status = %d, want 404", w.Code)
 	}
 
-	entries, _ := store.Query(eventlog.Query{Category: eventlog.CategoryWeb})
+	entries := store.Query(eventlog.Query{Category: eventlog.CategoryWeb}).Entries
 	if len(entries) != 1 {
 		t.Fatalf("entries = %+v", entries)
 	}
@@ -159,7 +159,7 @@ func TestSaveRecordsContainerName(t *testing.T) {
 		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
 	}
 
-	entries, _ := store.Query(eventlog.Query{Category: eventlog.CategoryWeb})
+	entries := store.Query(eventlog.Query{Category: eventlog.CategoryWeb}).Entries
 	if len(entries) != 1 || entries[0].Message != "保存容器配置" || entries[0].Level != eventlog.LevelInfo {
 		t.Fatalf("entries = %+v", entries)
 	}
@@ -174,7 +174,7 @@ func TestSaveRecordsContainerName(t *testing.T) {
 
 func TestWithEventLogRecordsOperationsThroughLogger(t *testing.T) {
 	handler, _, _ := setupTestHandler(t)
-	store := eventlog.NewStore(100, "")
+	store := eventlog.NewStore("")
 	var console strings.Builder
 	logger := slog.New(eventlog.NewHandler(slog.NewTextHandler(&console, nil), store))
 	WithEventLog(store, logger)(handler)
@@ -183,7 +183,7 @@ func TestWithEventLogRecordsOperationsThroughLogger(t *testing.T) {
 
 	doRequest(r, "GET", "/logs", nil)
 
-	entries, _ := store.Query(eventlog.Query{Category: eventlog.CategoryWeb})
+	entries := store.Query(eventlog.Query{Category: eventlog.CategoryWeb}).Entries
 	if len(entries) != 1 || entries[0].Message != "打开运行日志" {
 		t.Fatalf("entries = %+v", entries)
 	}
@@ -192,24 +192,44 @@ func TestWithEventLogRecordsOperationsThroughLogger(t *testing.T) {
 	}
 }
 
-func TestLogEntriesShowMore(t *testing.T) {
+func TestLogEntriesArePaged(t *testing.T) {
 	h, store := newLogTestServer(t)
-	for i := 0; i < logPageLimit+5; i++ {
-		store.Add(eventlog.Entry{Category: eventlog.CategoryDocker, Message: fmt.Sprintf("event %d", i)})
+	for i := 1; i <= logPageSize+5; i++ {
+		store.Add(eventlog.Entry{Category: eventlog.CategoryDocker, Message: fmt.Sprintf("event %03d", i)})
 	}
-	body := doRequest(h, "GET", "/logs/entries", nil).Body.String()
-	// html/template pads numbers in JS attributes with spaces.
-	if !strings.Contains(strings.ReplaceAll(body, " ", ""), fmt.Sprintf("watchcowLogs.more(%d)", 2*logPageLimit)) {
-		t.Errorf("show more button missing: %s", body[len(body)-400:])
+	body := doRequest(h, "GET", "/logs/entries?category=docker", nil).Body.String()
+	if !strings.Contains(body, "event 105") || strings.Contains(body, "event 005") {
+		t.Fatalf("newest page should hold the newest %d entries", logPageSize)
 	}
-	body = doRequest(h, "GET", fmt.Sprintf("/logs/entries?limit=%d", 2*logPageLimit), nil).Body.String()
-	if strings.Contains(body, "watchcowLogs.more(") || !strings.Contains(body, "event 0") {
-		t.Errorf("larger limit should show everything")
+	if !strings.Contains(body, "data-newest") || !strings.Contains(body, "第 1–100 条，共 105 条匹配记录") {
+		t.Errorf("newest page footer wrong: %s", body[strings.Index(body, "log-footer"):])
 	}
-	for _, raw := range []string{"abc", "-5", "999999"} {
-		r := httptest.NewRequest("GET", "/logs/entries?limit="+raw, nil)
-		if got := logLimitFromRequest(r); got < logPageLimit || got > eventlog.DefaultCapacity {
-			t.Errorf("limit %q -> %d", raw, got)
+	// The oldest row on the first page is event 006; "更早" pages before it.
+	older := doRequest(h, "GET", "/logs/entries?category=docker&before=6", nil).Body.String()
+	if !strings.Contains(older, "event 005") || strings.Contains(older, "event 006") || strings.Contains(older, "data-newest") {
+		t.Errorf("older page wrong: %s", older)
+	}
+	if !strings.Contains(older, "第 101–105 条") || !strings.Contains(older, "较新") || strings.Contains(older, "更早") {
+		t.Errorf("older page footer wrong: %s", older[strings.Index(older, "log-footer"):])
+	}
+	// Paging forward from the oldest page lands on the newest entries again.
+	newer := doRequest(h, "GET", "/logs/entries?category=docker&after=5", nil).Body.String()
+	if !strings.Contains(newer, "event 105") || !strings.Contains(newer, "data-newest") {
+		t.Errorf("newer page wrong")
+	}
+}
+
+func TestLogCursorFromRequest(t *testing.T) {
+	for raw, want := range map[string][2]uint64{
+		"":                    {0, 0},
+		"before=10":           {10, 0},
+		"after=7":             {0, 7},
+		"before=10&after=7":   {10, 0},
+		"before=abc&after=-1": {0, 0},
+	} {
+		before, after := logCursorFromRequest(httptest.NewRequest("GET", "/logs/entries?"+raw, nil))
+		if before != want[0] || after != want[1] {
+			t.Errorf("%q -> (%d, %d), want %v", raw, before, after, want)
 		}
 	}
 }

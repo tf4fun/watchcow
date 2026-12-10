@@ -1,16 +1,21 @@
-// Package eventlog keeps a bounded, optionally persisted record of what
-// WatchCow is doing: Docker events, dashboard operations and its own messages.
+// Package eventlog keeps a persisted record of what WatchCow is doing:
+// Docker events, dashboard operations and its own messages.
+//
+// Entries are appended as JSON lines to segment files in a directory. A new
+// segment starts every day and whenever the current one reaches
+// segmentMaxBytes; segments older than RetentionAge are deleted, and the
+// oldest ones go when all of them together exceed MaxTotalBytes. Nothing is
+// kept in memory: queries read the segments, which is cheap at this size.
 package eventlog
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,15 +38,23 @@ const (
 )
 
 const (
-	// DefaultCapacity is the number of entries kept in memory.
-	DefaultCapacity = 2000
-	// defaultMaxFileBytes is the size at which the persisted file is rotated.
-	defaultMaxFileBytes = 2 << 20
+	// RetentionAge is how long entries are kept.
+	RetentionAge = 7 * 24 * time.Hour
+	// MaxTotalBytes caps the size of all segments together.
+	MaxTotalBytes = 4 << 20
+	// segmentMaxBytes is the size at which a new segment is started. Small
+	// segments let the size cap drop old entries in small steps.
+	segmentMaxBytes = 512 << 10
 
 	// Limits that keep a single entry (and thus a persisted line) small.
 	maxMessageBytes   = 2048
 	maxAttrValueBytes = 512
 	maxAttrs          = 32
+)
+
+const (
+	segmentPrefix = "events-"
+	segmentSuffix = ".jsonl"
 )
 
 // Attr is a key/value detail attached to an entry.
@@ -60,44 +73,49 @@ type Entry struct {
 	Attrs    []Attr    `json:"attrs,omitempty"`
 }
 
-// Query selects entries from the store.
-type Query struct {
-	Category string // empty = all categories
-	MinLevel string // empty = all levels
-	Search   string // case-insensitive substring over message and attributes
-	Limit    int    // maximum entries returned (newest first); 0 = no limit
-}
-
-// Store is a concurrency-safe ring buffer of entries.
+// Store appends entries to segment files and answers queries from them.
+// With an empty directory it keeps the lines in memory instead, which is
+// meant for tests and as a fallback when the directory cannot be used.
 type Store struct {
 	mu     sync.Mutex
-	buf    []Entry // ring storage, len(buf) == capacity
-	head   int     // index of the oldest entry
-	size   int     // number of entries in buf
+	dir    string
 	nextID uint64
 
-	path     string
-	file     *os.File
-	fileSize int64
-	maxBytes int64
+	active     *os.File
+	activeSize int64
+	activeDay  string // local date of the entries in the active segment
+
+	memLines [][]byte // memory mode only
+	memBytes int64
+
+	// Overridable in tests.
+	now        func() time.Time
+	retention  time.Duration
+	maxTotal   int64
+	maxSegment int64
 }
 
-// NewStore creates a store holding up to capacity entries. If path is not
-// empty, entries are appended to it as JSON lines and restored on startup.
-func NewStore(capacity int, path string) *Store {
-	if capacity <= 0 {
-		capacity = DefaultCapacity
-	}
+// NewStore opens the log in dir, creating it if needed.
+func NewStore(dir string) *Store {
 	s := &Store{
-		buf:      make([]Entry, capacity),
-		nextID:   1,
-		path:     path,
-		maxBytes: defaultMaxFileBytes,
+		dir:        dir,
+		nextID:     1,
+		now:        time.Now,
+		retention:  RetentionAge,
+		maxTotal:   MaxTotalBytes,
+		maxSegment: segmentMaxBytes,
 	}
-	if path != "" {
-		s.restore()
-		s.openFile()
+	if dir == "" {
+		return s
 	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "eventlog: cannot create %s, keeping the log in memory: %v\n", dir, err)
+		s.dir = ""
+		return s
+	}
+	s.nextID = s.lastID() + 1
+	s.prune(s.now())
+	s.reopenActive()
 	return s
 }
 
@@ -110,73 +128,253 @@ func (s *Store) Add(e Entry) Entry {
 
 	e.ID = s.nextID
 	s.nextID++
-	s.push(e)
-	s.persist(e)
+	line, err := json.Marshal(e)
+	if err != nil {
+		return e
+	}
+	line = append(line, '\n')
+	if s.dir == "" {
+		s.addMemory(line)
+	} else {
+		s.write(e, line)
+	}
 	return e
 }
 
-// Query returns matching entries, newest first, plus the number of matches
-// before Limit was applied.
-func (s *Store) Query(q Query) ([]Entry, int) {
-	minRank := levelRank(q.MinLevel)
-	search := strings.ToLower(strings.TrimSpace(q.Search))
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	var result []Entry
-	total := 0
-	for i := s.size - 1; i >= 0; i-- {
-		e := s.at(i)
-		if q.Category != "" && e.Category != q.Category {
-			continue
-		}
-		if q.MinLevel != "" && levelRank(e.Level) < minRank {
-			continue
-		}
-		if search != "" && !matches(e, search) {
-			continue
-		}
-		total++
-		if q.Limit <= 0 || len(result) < q.Limit {
-			result = append(result, *e)
-		}
-	}
-	return result, total
-}
-
-// Close closes the persisted file. Entries added afterwards are kept in
-// memory only.
+// Close closes the active segment. Entries added afterwards start a new one.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.file == nil {
+	return s.closeActive()
+}
+
+// --- writing ----------------------------------------------------------------
+
+// write appends one line; it never logs through slog to avoid recursion.
+func (s *Store) write(e Entry, line []byte) {
+	day := e.Time.Local().Format(time.DateOnly)
+	if s.active != nil && (day != s.activeDay || (s.activeSize > 0 && s.activeSize+int64(len(line)) > s.maxSegment)) {
+		s.closeActive()
+	}
+	if s.active == nil {
+		if !s.openSegment(e.ID, day) {
+			return
+		}
+		s.prune(e.Time)
+	}
+	n, err := s.active.Write(line)
+	s.activeSize += int64(n)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "eventlog: write failed: %v\n", err)
+	}
+}
+
+func (s *Store) openSegment(firstID uint64, day string) bool {
+	path := filepath.Join(s.dir, segmentName(firstID))
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "eventlog: cannot open %s: %v\n", path, err)
+		return false
+	}
+	s.active, s.activeSize, s.activeDay = f, 0, day
+	if info, err := f.Stat(); err == nil {
+		s.activeSize = info.Size()
+	}
+	return true
+}
+
+// reopenActive continues the newest segment after a restart when it is from
+// today and not full, so restarts do not leave many small files behind.
+func (s *Store) reopenActive() {
+	segs := s.segments()
+	if len(segs) == 0 {
+		return
+	}
+	last := segs[len(segs)-1]
+	info, err := os.Stat(last.path)
+	today := s.now().Local().Format(time.DateOnly)
+	if err != nil || info.Size() >= s.maxSegment || info.ModTime().Local().Format(time.DateOnly) != today {
+		return
+	}
+	f, err := os.OpenFile(last.path, os.O_APPEND|os.O_RDWR, 0o644)
+	if err != nil {
+		return
+	}
+	size := info.Size()
+	// A crash can leave a partial last line; terminate it so the next entry
+	// starts on its own line instead of being glued to the broken one.
+	if size > 0 {
+		b := make([]byte, 1)
+		if _, err := f.ReadAt(b, size-1); err == nil && b[0] != '\n' {
+			if n, err := f.Write([]byte{'\n'}); err == nil {
+				size += int64(n)
+			}
+		}
+	}
+	s.active, s.activeSize, s.activeDay = f, size, today
+}
+
+func (s *Store) closeActive() error {
+	if s.active == nil {
 		return nil
 	}
-	err := s.file.Close()
-	s.file = nil
+	err := s.active.Close()
+	s.active = nil
 	return err
 }
 
-// --- ring buffer -----------------------------------------------------------
-
-// at returns the i-th oldest entry (0 <= i < size).
-func (s *Store) at(i int) *Entry {
-	return &s.buf[(s.head+i)%len(s.buf)]
-}
-
-// push appends an entry, overwriting the oldest one when full.
-func (s *Store) push(e Entry) {
-	if s.size < len(s.buf) {
-		s.buf[(s.head+s.size)%len(s.buf)] = e
-		s.size++
-		return
+// prune deletes segments past the retention age and then the oldest ones
+// while all segments together exceed the size cap. The active segment is
+// never deleted.
+func (s *Store) prune(now time.Time) {
+	segs := s.segments()
+	activeName := ""
+	if s.active != nil {
+		activeName = filepath.Base(s.active.Name())
 	}
-	s.buf[s.head] = e
-	s.head = (s.head + 1) % len(s.buf)
+	type sized struct {
+		segment
+		size int64
+	}
+	var keep []sized
+	var total int64
+	cutoff := now.Add(-s.retention)
+	for _, seg := range segs {
+		info, err := os.Stat(seg.path)
+		if err != nil {
+			continue
+		}
+		// A segment's modification time is that of its newest entry.
+		if seg.name != activeName && info.ModTime().Before(cutoff) {
+			os.Remove(seg.path)
+			continue
+		}
+		keep = append(keep, sized{seg, info.Size()})
+		total += info.Size()
+	}
+	for i := 0; total > s.maxTotal && i < len(keep); i++ {
+		if keep[i].name == activeName {
+			continue
+		}
+		if os.Remove(keep[i].path) == nil {
+			total -= keep[i].size
+		}
+	}
 }
 
-// --- helpers ---------------------------------------------------------------
+func (s *Store) addMemory(line []byte) {
+	s.memLines = append(s.memLines, line)
+	s.memBytes += int64(len(line))
+	drop := 0
+	for s.memBytes > s.maxTotal && drop < len(s.memLines)-1 {
+		s.memBytes -= int64(len(s.memLines[drop]))
+		drop++
+	}
+	if drop > 0 {
+		s.memLines = append([][]byte(nil), s.memLines[drop:]...)
+	}
+}
+
+// --- segments ---------------------------------------------------------------
+
+type segment struct {
+	name    string
+	path    string
+	firstID uint64
+}
+
+func segmentName(firstID uint64) string {
+	return fmt.Sprintf("%s%012d%s", segmentPrefix, firstID, segmentSuffix)
+}
+
+// segments lists the segment files, oldest first.
+func (s *Store) segments() []segment {
+	if s.dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil
+	}
+	var segs []segment
+	for _, de := range entries {
+		name := de.Name()
+		if de.IsDir() || !strings.HasPrefix(name, segmentPrefix) || !strings.HasSuffix(name, segmentSuffix) {
+			continue
+		}
+		id, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(name, segmentPrefix), segmentSuffix), 10, 64)
+		if err != nil {
+			continue
+		}
+		segs = append(segs, segment{name: name, path: filepath.Join(s.dir, name), firstID: id})
+	}
+	sort.Slice(segs, func(i, j int) bool { return segs[i].firstID < segs[j].firstID })
+	return segs
+}
+
+// lastID returns the highest entry ID on disk, or 0.
+func (s *Store) lastID() uint64 {
+	segs := s.segments()
+	for i := len(segs) - 1; i >= 0; i-- {
+		data, err := os.ReadFile(segs[i].path)
+		if err != nil {
+			continue
+		}
+		var last uint64
+		forEachLine(data, func(line []byte) {
+			// A line cut short by a crash still starts with its id; ignore it.
+			if id := lineID(line); id > last && json.Valid(line) {
+				last = id
+			}
+		})
+		if last > 0 {
+			return last
+		}
+	}
+	return 0
+}
+
+func forEachLine(data []byte, fn func(line []byte)) {
+	forEachLineUntil(data, func(line []byte) bool {
+		fn(line)
+		return false
+	})
+}
+
+// forEachLineUntil calls fn for each non-empty line until it returns true.
+func forEachLineUntil(data []byte, fn func(line []byte) bool) {
+	for len(data) > 0 {
+		line := data
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			line, data = data[:i], data[i+1:]
+		} else {
+			data = nil
+		}
+		if line = bytes.TrimSpace(line); len(line) > 0 && fn(line) {
+			return
+		}
+	}
+}
+
+// lineID reads the ID of a persisted entry without decoding the rest. The
+// encoder always writes the id field first.
+func lineID(line []byte) uint64 {
+	rest, ok := bytes.CutPrefix(line, []byte(`{"id":`))
+	if !ok {
+		return 0
+	}
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	id, err := strconv.ParseUint(string(rest[:end]), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
+}
+
+// --- helpers ----------------------------------------------------------------
 
 func normalize(e *Entry) {
 	if e.Time.IsZero() {
@@ -217,18 +415,6 @@ func TruncateString(s string, max int) string {
 	return s[:cut] + "…"
 }
 
-func matches(e *Entry, search string) bool {
-	if strings.Contains(strings.ToLower(e.Message), search) {
-		return true
-	}
-	for _, a := range e.Attrs {
-		if strings.Contains(strings.ToLower(a.Key+"="+a.Value), search) {
-			return true
-		}
-	}
-	return false
-}
-
 func levelRank(level string) int {
 	switch strings.ToUpper(level) {
 	case LevelDebug:
@@ -242,102 +428,4 @@ func levelRank(level string) int {
 	default:
 		return 0
 	}
-}
-
-// --- persistence -----------------------------------------------------------
-
-func (s *Store) openFile() {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "eventlog: cannot create directory: %v\n", err)
-		return
-	}
-	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "eventlog: cannot open %s: %v\n", s.path, err)
-		return
-	}
-	if info, err := f.Stat(); err == nil {
-		s.fileSize = info.Size()
-	}
-	// A crash can leave a partial last line; terminate it so the next entry
-	// starts on its own line instead of being glued to the broken one.
-	if s.fileSize > 0 {
-		last := make([]byte, 1)
-		if _, err := f.ReadAt(last, s.fileSize-1); err == nil && last[0] != '\n' {
-			if n, err := f.Write([]byte{'\n'}); err == nil {
-				s.fileSize += int64(n)
-			}
-		}
-	}
-	s.file = f
-}
-
-// persist appends one entry; it never logs through slog to avoid recursion.
-func (s *Store) persist(e Entry) {
-	if s.file == nil {
-		return
-	}
-	line, err := json.Marshal(e)
-	if err != nil {
-		return
-	}
-	line = append(line, '\n')
-	n, err := s.file.Write(line)
-	s.fileSize += int64(n)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "eventlog: write failed: %v\n", err)
-		return
-	}
-	if s.fileSize >= s.maxBytes {
-		s.rotate()
-	}
-}
-
-func (s *Store) rotate() {
-	s.file.Close()
-	s.file = nil
-	if err := os.Rename(s.path, s.path+".1"); err != nil {
-		fmt.Fprintf(os.Stderr, "eventlog: rotate failed: %v\n", err)
-	}
-	s.fileSize = 0
-	s.openFile()
-}
-
-// restore loads the most recent entries from the rotated and current files.
-// Unreadable lines are skipped; reading never stops early on a long line.
-func (s *Store) restore() {
-	for _, p := range []string{s.path + ".1", s.path} {
-		f, err := os.Open(p)
-		if err != nil {
-			continue
-		}
-		r := bufio.NewReader(f)
-		for {
-			line, err := r.ReadBytes('\n')
-			if line = bytes.TrimSpace(line); len(line) > 0 {
-				s.restoreLine(line)
-			}
-			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					fmt.Fprintf(os.Stderr, "eventlog: reading %s: %v\n", p, err)
-				}
-				break
-			}
-		}
-		f.Close()
-	}
-}
-
-func (s *Store) restoreLine(line []byte) {
-	var e Entry
-	if json.Unmarshal(line, &e) != nil || e.ID == 0 {
-		return
-	}
-	// Keep IDs strictly increasing so lookups by ID stay valid.
-	if e.ID < s.nextID {
-		return
-	}
-	normalize(&e)
-	s.nextID = e.ID + 1
-	s.push(e)
 }

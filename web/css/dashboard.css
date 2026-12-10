@@ -992,8 +992,17 @@ body.dashboard-shell {
     font-size: 12px;
 }
 
+.log-pager {
+    display: flex;
+    gap: 6px;
+}
+
 .log-empty {
     padding: 56px 18px;
+}
+
+.log-empty .button {
+    margin-top: 12px;
 }
 
 @media (max-width: 768px) {

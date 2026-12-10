@@ -8,61 +8,81 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
-func TestStoreRingBufferKeepsNewest(t *testing.T) {
-	s := NewStore(3, "")
-	for i := 0; i < 5; i++ {
-		s.Add(Entry{Message: string(rune('a' + i))})
+func ids(entries []Entry) []uint64 {
+	out := make([]uint64, len(entries))
+	for i, e := range entries {
+		out[i] = e.ID
 	}
-	got, total := s.Query(Query{})
-	if total != 3 || len(got) != 3 {
-		t.Fatalf("total=%d len=%d, want 3", total, len(got))
-	}
-	if got[0].Message != "e" || got[2].Message != "c" {
-		t.Fatalf("unexpected order: %+v", got)
-	}
-	if got[0].ID != 5 || got[2].ID != 3 {
-		t.Fatalf("IDs = %d..%d, want 5..3", got[0].ID, got[2].ID)
-	}
+	return out
 }
 
 func TestQueryFilters(t *testing.T) {
-	s := NewStore(10, "")
+	s := NewStore("")
 	s.Add(Entry{Category: CategoryDocker, Level: LevelInfo, Message: "容器已启动", Attrs: []Attr{{"container", "nginx"}}})
-	s.Add(Entry{Category: CategoryWeb, Level: LevelWarn, Message: "bad request"})
-	s.Add(Entry{Category: CategoryApp, Level: LevelError, Message: "boom"})
+	s.Add(Entry{Category: CategoryWeb, Level: LevelWarn, Message: "bad <request>"})
+	s.Add(Entry{Category: CategoryApp, Level: LevelError, Message: "BOOM"})
+	s.Add(Entry{Category: CategoryApp, Level: LevelDebug, Message: "Éclair", Attrs: []Attr{{"Mode", "Fast"}}})
 
-	if got, _ := s.Query(Query{Category: CategoryDocker}); len(got) != 1 {
-		t.Fatalf("category filter: %d", len(got))
-	}
-	if got, _ := s.Query(Query{MinLevel: LevelWarn}); len(got) != 2 {
-		t.Fatalf("level filter: %d", len(got))
-	}
-	if got, _ := s.Query(Query{Search: "NGINX"}); len(got) != 1 {
-		t.Fatalf("search filter: %d", len(got))
-	}
-	got, total := s.Query(Query{Limit: 1})
-	if len(got) != 1 || total != 3 || got[0].Message != "boom" {
-		t.Fatalf("limit: len=%d total=%d %+v", len(got), total, got)
+	for name, test := range map[string]struct {
+		q    Query
+		want int
+	}{
+		"category":              {Query{Category: CategoryDocker}, 1},
+		"level":                 {Query{MinLevel: LevelWarn}, 2},
+		"search ignores case":   {Query{Search: "NGINX"}, 1},
+		"search upper in log":   {Query{Search: "boom"}, 1},
+		"search mixed case":     {Query{Search: "BaD"}, 1},
+		"search non-ascii case": {Query{Search: "éclair"}, 1},
+		"search chinese":        {Query{Search: "已启动"}, 1},
+		"search key=value":      {Query{Search: "container=ngi"}, 1},
+		"search key=value case": {Query{Search: "mode=fast"}, 1},
+		"search across fields":  {Query{Search: "container=start"}, 0},
+		"search escaped":        {Query{Search: "<request>"}, 1},
+		"search no match":       {Query{Search: "absent"}, 0},
+		"combined":              {Query{Category: CategoryWeb, Search: "nginx"}, 0},
+	} {
+		if got := s.Query(test.q); got.Total != test.want || len(got.Entries) != test.want {
+			t.Errorf("%s: total=%d entries=%d, want %d", name, got.Total, len(got.Entries), test.want)
+		}
 	}
 }
 
+func TestQueryPagesByID(t *testing.T) {
+	s := NewStore("")
+	for i := 0; i < 25; i++ {
+		s.Add(Entry{Message: fmt.Sprintf("entry %d", i+1)})
+	}
+	check := func(name string, q Query, first, last uint64, offset int, newer, older bool) {
+		t.Helper()
+		q.Limit = 10
+		p := s.Query(q)
+		got := ids(p.Entries)
+		if len(got) == 0 || got[0] != first || got[len(got)-1] != last || p.Total != 25 || p.Offset != offset || p.Newer != newer || p.Older != older {
+			t.Errorf("%s: ids=%v total=%d offset=%d newer=%v older=%v", name, got, p.Total, p.Offset, p.Newer, p.Older)
+		}
+	}
+	check("newest", Query{}, 25, 16, 0, false, true)
+	check("older", Query{Before: 16}, 15, 6, 10, true, true)
+	check("oldest", Query{Before: 6}, 5, 1, 20, true, false)
+	check("newer than 5", Query{After: 5}, 15, 6, 10, true, true)
+	check("newer than 15", Query{After: 15}, 25, 16, 0, false, true)
+}
+
 func TestIdenticalMessagesAreAllRecorded(t *testing.T) {
-	s := NewStore(10, "")
+	s := NewStore("")
 	first := s.Add(Entry{Level: LevelInfo, Message: "正在安装 fnOS 应用", Attrs: []Attr{{"app", "a"}}})
 	second := s.Add(Entry{Level: LevelInfo, Message: "正在安装 fnOS 应用", Attrs: []Attr{{"app", "a"}}})
-	if first.ID == second.ID {
-		t.Fatalf("identical messages share an entry: %+v %+v", first, second)
-	}
-	if _, total := s.Query(Query{}); total != 2 {
-		t.Fatalf("total = %d, want 2", total)
+	if first.ID == second.ID || s.Query(Query{}).Total != 2 {
+		t.Fatalf("identical messages were not both recorded: %+v %+v", first, second)
 	}
 }
 
 func TestEntriesAreTruncated(t *testing.T) {
-	s := NewStore(10, "")
+	s := NewStore("")
 	long := strings.Repeat("容", maxMessageBytes) // 3 bytes per rune
 	e := s.Add(Entry{Message: long, Attrs: []Attr{{"error", long}}})
 	if len(e.Message) > maxMessageBytes+len("…") || !utf8.ValidString(e.Message) || !strings.HasSuffix(e.Message, "…") {
@@ -73,83 +93,140 @@ func TestEntriesAreTruncated(t *testing.T) {
 	}
 }
 
-func TestPersistenceRestoresAndContinuesIDs(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "sub", "events.jsonl")
-	s := NewStore(10, path)
+func TestEntriesOlderThanRetentionAreHidden(t *testing.T) {
+	s := NewStore("")
+	s.Add(Entry{Time: time.Now().Add(-RetentionAge - time.Hour), Message: "old"})
+	s.Add(Entry{Message: "new"})
+	if p := s.Query(Query{}); p.Total != 1 || p.Entries[0].Message != "new" {
+		t.Fatalf("entries = %+v", p.Entries)
+	}
+}
+
+func TestPersistenceContinuesIDs(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "logs")
+	s := NewStore(dir)
 	s.Add(Entry{Message: "one"})
 	s.Add(Entry{Message: "two", Category: CategoryDocker})
 	s.Close()
 
-	s2 := NewStore(10, path)
+	s2 := NewStore(dir)
 	defer s2.Close()
-	got, _ := s2.Query(Query{})
+	got := s2.Query(Query{}).Entries
 	if len(got) != 2 || got[0].Message != "two" || got[0].Category != CategoryDocker {
 		t.Fatalf("restored: %+v", got)
 	}
 	if e := s2.Add(Entry{Message: "three"}); e.ID != 3 {
 		t.Fatalf("next ID = %d, want 3", e.ID)
 	}
+	if segs := s2.segments(); len(segs) != 1 {
+		t.Fatalf("restart on the same day should continue the segment, got %d segments", len(segs))
+	}
 }
 
-func TestRestoreSurvivesLongAndBrokenLines(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "events.jsonl")
-	huge := strings.Repeat("x", 2<<20) // longer than any scanner buffer
-	content := `{"id":1,"time":"2026-01-01T00:00:00Z","level":"INFO","category":"app","msg":"first"}` + "\n" +
-		`{"id":2,"time":"2026-01-01T00:00:01Z","level":"INFO","category":"app","msg":"` + huge + `"}` + "\n" +
+func TestLongAndBrokenLines(t *testing.T) {
+	dir := t.TempDir()
+	ts := func(sec int) string {
+		return time.Now().Add(time.Duration(sec) * time.Second).UTC().Format(time.RFC3339Nano)
+	}
+	huge := strings.Repeat("x", 2<<20)
+	content := `{"id":1,"time":"` + ts(0) + `","level":"INFO","category":"app","msg":"first"}` + "\n" +
+		`{"id":2,"time":"` + ts(1) + `","level":"INFO","category":"app","msg":"` + huge + `"}` + "\n" +
 		"not json\n" +
-		`{"id":3,"time":"2026-01-01T00:00:02Z","level":"INFO","category":"app","msg":"third"}` + "\n" +
-		`{"id":4,"time":"2026-01-01T00:00:03Z","lev` // crash in the middle of a write
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		`{"id":3,"time":"` + ts(2) + `","level":"INFO","category":"app","msg":"third"}` + "\n" +
+		`{"id":4,"time":"` + ts(3) + `","lev` // crash in the middle of a write
+	if err := os.WriteFile(filepath.Join(dir, segmentName(1)), []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	s := NewStore(10, path)
-	got, _ := s.Query(Query{})
+	s := NewStore(dir)
+	got := s.Query(Query{}).Entries
 	if len(got) != 3 || got[0].Message != "third" || got[2].Message != "first" {
-		t.Fatalf("restored: %d entries %+v", len(got), got[0])
+		t.Fatalf("read %d entries", len(got))
 	}
 	if len(got[1].Message) > maxMessageBytes+len("…") {
-		t.Fatalf("restored long message not truncated: %d bytes", len(got[1].Message))
+		t.Fatalf("long message not truncated: %d bytes", len(got[1].Message))
 	}
-	s.Add(Entry{Message: "after crash"})
+	if e := s.Add(Entry{Message: "after crash"}); e.ID != 4 {
+		t.Fatalf("next ID = %d, want 4", e.ID)
+	}
 	s.Close()
 
-	// The entry written after the broken line must survive another restart.
-	s2 := NewStore(10, path)
-	defer s2.Close()
-	got, _ = s2.Query(Query{Limit: 1})
-	if len(got) != 1 || got[0].Message != "after crash" || got[0].ID != 4 {
+	got = NewStore(dir).Query(Query{Limit: 1}).Entries
+	if len(got) != 1 || got[0].Message != "after crash" {
 		t.Fatalf("entry after partial line lost: %+v", got)
 	}
 }
 
-func TestRotationKeepsPreviousFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "events.jsonl")
-	s := NewStore(100, path)
-	s.maxBytes = 512
-	for i := 0; i < 20; i++ {
-		s.Add(Entry{Message: fmt.Sprintf("entry %02d", i)})
+func TestNewSegmentEachDay(t *testing.T) {
+	dir := t.TempDir()
+	s := NewStore(dir)
+	defer s.Close()
+	now := time.Now()
+	s.Add(Entry{Time: now.Add(-24 * time.Hour), Message: "yesterday"})
+	s.Add(Entry{Time: now, Message: "today"})
+	if segs := s.segments(); len(segs) != 2 {
+		t.Fatalf("got %d segments, want one per day", len(segs))
+	}
+	if p := s.Query(Query{}); p.Total != 2 {
+		t.Fatalf("total = %d", p.Total)
+	}
+}
+
+func TestSizeCapDropsOldestSegments(t *testing.T) {
+	dir := t.TempDir()
+	s := NewStore(dir)
+	s.maxSegment = 1024
+	s.maxTotal = 4096
+	for i := 0; i < 200; i++ {
+		s.Add(Entry{Message: fmt.Sprintf("entry %03d %s", i, strings.Repeat("x", 40))})
 	}
 	s.Close()
-	if _, err := os.Stat(path + ".1"); err != nil {
-		t.Fatalf("rotated file missing: %v", err)
-	}
 
-	s2 := NewStore(100, path)
-	defer s2.Close()
-	got, _ := s2.Query(Query{})
-	if len(got) == 0 || got[0].Message != "entry 19" {
-		t.Fatalf("restored newest: %+v", got)
+	var total int64
+	for _, seg := range s.segments() {
+		info, err := os.Stat(seg.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += info.Size()
 	}
-	for i := 1; i < len(got); i++ {
-		if got[i].ID >= got[i-1].ID {
-			t.Fatalf("restored entries out of order: %d then %d", got[i-1].ID, got[i].ID)
+	if total > s.maxTotal+s.maxSegment {
+		t.Fatalf("segments use %d bytes, cap %d", total, s.maxTotal)
+	}
+	p := s.Query(Query{})
+	if p.Entries[0].Message[:9] != "entry 199" || p.Total >= 200 {
+		t.Fatalf("newest = %q, total = %d", p.Entries[0].Message, p.Total)
+	}
+	for i := 1; i < len(p.Entries); i++ {
+		if p.Entries[i].ID >= p.Entries[i-1].ID {
+			t.Fatalf("entries out of order: %d then %d", p.Entries[i-1].ID, p.Entries[i].ID)
 		}
 	}
 }
 
+func TestRetentionDeletesOldSegments(t *testing.T) {
+	dir := t.TempDir()
+	s := NewStore(dir)
+	s.Add(Entry{Message: "old"})
+	s.Close()
+	old := s.segments()[0].path
+	week := time.Now().Add(-RetentionAge - time.Hour)
+	if err := os.Chtimes(old, week, week); err != nil {
+		t.Fatal(err)
+	}
+
+	s2 := NewStore(dir)
+	defer s2.Close()
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("segment older than the retention period was kept: %v", err)
+	}
+	if e := s2.Add(Entry{Message: "new"}); e.ID != 2 {
+		t.Fatalf("IDs must continue after pruning everything, got %d", e.ID)
+	}
+}
+
 func TestHandlerRoutesCategoryAndAttrs(t *testing.T) {
-	store := NewStore(10, "")
+	store := NewStore("")
 	var out bytes.Buffer
 	logger := slog.New(NewHandler(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelInfo}), store))
 
@@ -157,7 +234,7 @@ func TestHandlerRoutesCategoryAndAttrs(t *testing.T) {
 	logger.Info("container up", CategoryKey, CategoryDocker, "container", "nginx")
 	logger.With("component", "monitor").WithGroup("g").Warn("careful", "n", 3)
 
-	got, _ := store.Query(Query{})
+	got := store.Query(Query{}).Entries
 	if len(got) != 2 {
 		t.Fatalf("stored %d entries, want 2 (debug filtered)", len(got))
 	}
@@ -177,12 +254,12 @@ func TestHandlerRoutesCategoryAndAttrs(t *testing.T) {
 }
 
 func TestHandlerPrefixesAttrsWithOpenGroups(t *testing.T) {
-	store := NewStore(10, "")
+	store := NewStore("")
 	logger := slog.New(NewHandler(slog.NewTextHandler(&bytes.Buffer{}, nil), store))
 
 	logger.With("a", 1).WithGroup("g").With("b", 2).WithGroup("h").Info("msg", "c", 3)
 
-	got, _ := store.Query(Query{})
+	got := store.Query(Query{}).Entries
 	if len(got) != 1 {
 		t.Fatalf("stored %d entries", len(got))
 	}
@@ -192,5 +269,35 @@ func TestHandlerPrefixesAttrsWithOpenGroups(t *testing.T) {
 	}
 	if strings.Join(keys, ",") != "a,g.b,g.h.c" {
 		t.Fatalf("keys = %v, want [a g.b g.h.c]", keys)
+	}
+}
+
+// BenchmarkQueryFullLog measures a page query over a full 4 MB log.
+func BenchmarkQueryFullLog(b *testing.B) {
+	s := NewStore(b.TempDir())
+	defer s.Close()
+	for i := 0; ; i++ {
+		s.Add(Entry{Category: []string{CategoryApp, CategoryDocker, CategoryWeb}[i%3], Message: "容器已启动", Attrs: []Attr{
+			{"event", "start"}, {"container", fmt.Sprintf("app-%d", i%40)}, {"id", "4516439112c1"}, {"image", "linuxserver/jackett:latest"},
+		}})
+		if i%1000 == 0 && s.activeSize > 0 && len(s.segments()) >= MaxTotalBytes/segmentMaxBytes {
+			break
+		}
+	}
+	b.Logf("entries on disk: %d", s.Query(Query{}).Total)
+	for _, q := range []struct {
+		name string
+		q    Query
+	}{
+		{"newest", Query{Limit: 100}},
+		{"category", Query{Category: CategoryDocker, Limit: 100}},
+		{"search", Query{Search: "app-7", Limit: 100}},
+		{"search-kv", Query{Search: "container=app-7", Limit: 100}},
+	} {
+		b.Run(q.name, func(b *testing.B) {
+			for b.Loop() {
+				s.Query(q.q)
+			}
+		})
 	}
 }

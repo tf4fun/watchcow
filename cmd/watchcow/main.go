@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -20,11 +21,24 @@ import (
 const fallbackSocketPath = "/tmp/watchcow/watchcow.sock"
 
 // getEventLogPath returns where the run log is persisted so it survives restarts.
-func getEventLogPath() string {
+// isTerminal reports whether f is an interactive terminal.
+func isTerminal(f *os.File) bool {
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+// getEventLogDir returns where the run log keeps its segment files. The
+// single log file of earlier versions is deleted; the run log is not worth
+// migrating.
+func getEventLogDir() string {
+	base := "/tmp/watchcow"
 	if pkgVar := os.Getenv("TRIM_PKGVAR"); pkgVar != "" {
-		return filepath.Join(pkgVar, "events.jsonl")
+		base = pkgVar
 	}
-	return "/tmp/watchcow/events.jsonl"
+	old := filepath.Join(base, "events.jsonl")
+	os.Remove(old)
+	os.Remove(old + ".1")
+	return filepath.Join(base, "logs")
 }
 
 // getDefaultSocketPath returns socket path based on environment
@@ -77,10 +91,17 @@ func runServerMode(socketPath string, debug bool) {
 	opts := &slog.HandlerOptions{
 		Level: logLevel,
 	}
-	// Tee every log record into the run log shown on the dashboard's log page.
-	eventStore := eventlog.NewStore(eventlog.DefaultCapacity, getEventLogPath())
+	// Every log record goes to the run log shown on the dashboard's log
+	// page. It is echoed to the console only when one is attached (e.g. a
+	// manual run over SSH); under fnOS stdout is not a file, so nothing is
+	// written twice.
+	eventStore := eventlog.NewStore(getEventLogDir())
 	defer eventStore.Close()
-	logHandler := eventlog.NewHandler(slog.NewTextHandler(os.Stdout, opts), eventStore)
+	console := io.Discard
+	if isTerminal(os.Stdout) {
+		console = os.Stdout
+	}
+	logHandler := eventlog.NewHandler(slog.NewTextHandler(console, opts), eventStore)
 	logger := slog.New(logHandler)
 	slog.SetDefault(logger)
 

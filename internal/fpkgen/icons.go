@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"log/slog"
 	"os"
 	"path/filepath"
 
@@ -34,7 +35,7 @@ func (g *Generator) handleIcons(appDir string, config *AppConfig) error {
 		entry := &config.Entries[i]
 		entryIcon, err := loadIcon(entry.Icon, basePath)
 		if err != nil && entry.Icon != "" {
-			fmt.Printf("Warning: Failed to load icon for entry '%s': %v\n", entry.Name, err)
+			slog.Warn("加载入口图标失败，使用默认图标", "app", config.AppName, "entry", entry.Name, "error", err)
 		}
 
 		// Use default icon if loading failed
