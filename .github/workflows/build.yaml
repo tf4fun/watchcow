@@ -11,6 +11,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -25,12 +28,14 @@ jobs:
             suffix: arm
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
-          go-version: '1.25'
+          go-version: '1.27'
+          # Pick up the newest 1.27.x patch release instead of a cached one.
+          check-latest: true
 
       - name: Update manifest version from tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -113,7 +118,7 @@ jobs:
           mv fnos-app/watchcow.fpk watchcow-${{ matrix.suffix }}.fpk
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: watchcow-${{ matrix.suffix }}-package
           path: watchcow-${{ matrix.suffix }}.fpk
@@ -132,7 +137,7 @@ jobs:
           merge-multiple: true
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             watchcow-x86.fpk
