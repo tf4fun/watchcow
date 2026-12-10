@@ -44,6 +44,18 @@ func NewGenerator() (*Generator, error) {
 	}, nil
 }
 
+// TempDir returns where packages are generated before installation: the
+// app's temporary directory provided by fnOS (TRIM_PKGTMP), or the system
+// default when it is not set or missing.
+func TempDir() string {
+	if dir := os.Getenv("TRIM_PKGTMP"); dir != "" {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return dir
+		}
+	}
+	return ""
+}
+
 // GenerateFromContainer creates fnOS app structure from a running container
 // Returns the config, temp directory path (caller should clean up after install)
 func (g *Generator) GenerateFromContainer(ctx context.Context, containerID string) (*AppConfig, string, error) {
@@ -61,7 +73,7 @@ func (g *Generator) GenerateFromContainer(ctx context.Context, containerID strin
 	}
 
 	// 3. Create temp directory for app package
-	appDir, err := os.MkdirTemp("", "watchcow-"+config.AppName+"-")
+	appDir, err := os.MkdirTemp(TempDir(), "watchcow-"+config.AppName+"-")
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to create temp directory: %w", err)
 	}
@@ -72,7 +84,7 @@ func (g *Generator) GenerateFromContainer(ctx context.Context, containerID strin
 	}
 
 	// 4. Generate all files using templates
-	slog.Info("正在生成 fnOS 应用安装包", "appName", config.AppName, "container", config.ContainerName)
+	slog.Info("正在生成 fnOS 应用安装包", "app", config.AppName, "container", config.ContainerName)
 
 	data := NewTemplateData(config)
 

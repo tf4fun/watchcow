@@ -103,7 +103,7 @@ func (i *Installer) InstallLocal(appDir string, labels map[string]string) error 
 			return fmt.Errorf("appcenter-cli install-local failed: %s", message)
 		}
 	}
-	fmt.Print(string(output))
+	slog.Debug("appcenter-cli install-local 输出", "output", message)
 	return nil
 }
 
@@ -220,14 +220,10 @@ func (i *Installer) StartApp(appName string) error {
 
 	slog.Info("正在启动 fnOS 应用", "app", appName)
 
-	cmd := exec.Command(i.appcenterCLIPath, "start", appName)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to start app: %w", err)
+	output, err := exec.Command(i.appcenterCLIPath, "start", appName).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("appcenter-cli start failed: %w: %s", err, strings.TrimSpace(string(output)))
 	}
-
 	return nil
 }
 
@@ -235,14 +231,10 @@ func (i *Installer) StartApp(appName string) error {
 func (i *Installer) StopApp(appName string) error {
 	slog.Info("正在停止 fnOS 应用", "app", appName)
 
-	cmd := exec.Command(i.appcenterCLIPath, "stop", appName)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to stop app: %w", err)
+	output, err := exec.Command(i.appcenterCLIPath, "stop", appName).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("appcenter-cli stop failed: %w: %s", err, strings.TrimSpace(string(output)))
 	}
-
 	return nil
 }
 

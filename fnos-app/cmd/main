@@ -1,13 +1,19 @@
 #!/bin/bash
 
-LOG_FILE="${TRIM_PKGVAR}/info.log"
+# WatchCow writes all of its logging to the run log (shown on the dashboard
+# and stored under ${TRIM_PKGVAR}/logs), so stdout is discarded. stderr is
+# kept in a small file: it only receives what cannot go through the run log,
+# such as a crash report or a failure before the run log is opened.
+STDERR_LOG="${TRIM_PKGVAR}/stderr.log"
+STDERR_LOG_MAX_BYTES=1048576
 PID_FILE="${TRIM_PKGVAR}/app.pid"
 
 # WatchCow binary
 CMD="${TRIM_APPDEST}/watchcow"
 
+# Records something only this script knows, e.g. a forced stop.
 log_msg() {
-    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> ${LOG_FILE}
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${STDERR_LOG}"
 }
 
 start_process() {
@@ -15,48 +21,41 @@ start_process() {
         return 0
     fi
 
-    log_msg "Starting process ..."
-    # run cmd to start process
-    bash -c "${CMD}" >> ${LOG_FILE} 2>&1 &
-    # write pid to pidfile
-    printf "%s" "$!" > ${PID_FILE}
-    # log_msg "CMD = ${CMD}"
-    # log_msg "pid = $!"
+    # Earlier versions appended all output to info.log without a size limit.
+    rm -f "${TRIM_PKGVAR}/info.log"
+    if [ -f "${STDERR_LOG}" ] && [ "$(stat -c %s "${STDERR_LOG}" 2>/dev/null || echo 0)" -gt "${STDERR_LOG_MAX_BYTES}" ]; then
+        : > "${STDERR_LOG}"
+    fi
+
+    "${CMD}" > /dev/null 2>> "${STDERR_LOG}" &
+    printf "%s" "$!" > "${PID_FILE}"
     return 0
 }
 
 stop_process() {
-    log_msg "Stopping process ..."
-
     if [ -r "${PID_FILE}" ]; then
         pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
-        
-        log_msg "pid=${pid}"
+
         if ! check_process "${pid}"; then
             # process not exist, delete pidfile
             rm -f "${PID_FILE}"
-            log_msg "remove pid file 1"
             return
         fi
 
-        log_msg "send TERM signal to PID:${pid}..."
-        kill -TERM ${pid} >> ${LOG_FILE} 2>&1
+        kill -TERM "${pid}" 2>/dev/null
 
         local count=0
         while check_process "${pid}" && [ $count -lt 10 ]; do
             sleep 1
             count=$((count + 1))
-            log_msg "waiting process terminal... (${count}s/10s)"
         done
 
         if check_process "${pid}"; then
-            log_msg "send KILL signal to PID:${pid}..."
+            log_msg "WatchCow (PID ${pid}) did not exit within 10s after SIGTERM, sending SIGKILL"
             kill -KILL "${pid}"
             sleep 1
-            rm -f "${PID_FILE}"
-        else
-            log_msg "process killed... "
         fi
+        rm -f "${PID_FILE}"
     fi
 
     return 0
@@ -79,7 +78,7 @@ status() {
         else
             # Process is not running but pidfile exists - clean it up
             rm -f "${PID_FILE}"
-        fi    
+        fi
     fi
 
     return 1
@@ -96,9 +95,9 @@ stop)
     ;;
 status)
     # check application status command. exit 0 if running, exit 3 if not running
-    if status; then 
+    if status; then
         exit 0
-    else 
+    else
         exit 3
     fi
     ;;

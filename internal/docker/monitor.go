@@ -1163,7 +1163,7 @@ func (m *Monitor) generateFromStoredConfig(ctx context.Context, containerID stri
 	config := appConfigFromStored(storedCfg, containerID, strings.TrimPrefix(info.Name, "/"), info.Config.Image)
 
 	// Create temp directory for app package
-	appDir, err := os.MkdirTemp("", "watchcow-app-*")
+	appDir, err := os.MkdirTemp(fpkgen.TempDir(), "watchcow-app-*")
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to create temp dir: %w", err)
 	}
