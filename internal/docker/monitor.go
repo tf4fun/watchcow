@@ -1197,13 +1197,20 @@ func (m *Monitor) processStop(op *AppOperation) {
 		slog.Debug("容器未安装应用，跳过停止", "id", op.ContainerID)
 		return
 	}
-	slog.Info("正在停止 fnOS 应用", "app", state.AppName)
+	// The reconciler may queue another stop while one is in flight; once the
+	// app is stopped there is nothing left to do.
+	if registered := m.registry.Get(state.AppName); registered != nil && registered.Status == app.StatusStopped {
+		slog.Debug("应用已停用，跳过停止", "app", state.AppName)
+		return
+	}
 	if m.installer != nil {
+		// installer.StopApp logs "正在停止 fnOS 应用" itself.
 		if err := m.installer.StopApp(state.AppName); err != nil {
 			slog.Error("停止 fnOS 应用失败", "app", state.AppName, "error", err)
 			return
 		}
 		m.registry.UpdateStatus(state.AppName, app.StatusStopped)
+		slog.Info("fnOS 应用已停用", "app", state.AppName)
 	}
 }
 
@@ -1237,7 +1244,7 @@ func (m *Monitor) processDestroy(op *AppOperation) {
 	// Uninstall if was installed
 	if wasInstalled {
 		if m.installer != nil {
-			slog.Info("正在卸载 fnOS 应用", "app", appName)
+			// installer.Uninstall logs "正在卸载 fnOS 应用" itself.
 			if err := m.installer.Uninstall(appName); err != nil {
 				slog.Error("容器删除后卸载 fnOS 应用失败", "app", appName, "error", err)
 			} else if err := m.clearLabelRevision(appName); err != nil {
@@ -1613,11 +1620,14 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 			state.State = "exited"
 		})
 
-		// Queue stop operation
-		m.queueOperation(&AppOperation{
-			Type:        "stop",
-			ContainerID: containerID,
-		})
+		// docker stop emits both die and stop for one exit. die is sent for
+		// every exit (crashes included), so only it queues the app stop.
+		if event.Action == "die" {
+			m.queueOperation(&AppOperation{
+				Type:        "stop",
+				ContainerID: containerID,
+			})
+		}
 
 	case "destroy":
 		slog.Debug("容器已删除", "container", containerName, "id", containerID)

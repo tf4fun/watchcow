@@ -156,7 +156,7 @@ func parseInstallVolume(output string) string {
 
 // Uninstall uninstalls an application
 func (i *Installer) Uninstall(appName string) error {
-	slog.Info("正在卸载 fnOS 应用", "appName", appName)
+	slog.Info("正在卸载 fnOS 应用", "app", appName)
 
 	// First stop the app
 	stopCmd := exec.Command(i.appcenterCLIPath, "stop", appName)
@@ -177,7 +177,7 @@ func (i *Installer) Uninstall(appName string) error {
 		return i.restoreStoppedApp(appName, stopErr, fmt.Errorf("appcenter-cli reported success but %s is still installed", appName))
 	}
 
-	slog.Info("fnOS 应用卸载成功", "appName", appName)
+	slog.Info("fnOS 应用卸载成功", "app", appName)
 	return nil
 }
 
@@ -192,18 +192,18 @@ func (i *Installer) restoreStoppedApp(appName string, stopErr, uninstallErr erro
 			RestoreErr:   fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output))),
 		}
 	}
-	slog.Warn("卸载失败，已恢复应用", "appName", appName)
+	slog.Warn("卸载失败，已恢复应用", "app", appName)
 	return uninstallErr
 }
 
 // StartApp starts an installed application
 func (i *Installer) StartApp(appName string) error {
 	if i.IsAppStarting(appName) {
-		slog.Info("fnOS 应用正在启动，跳过", "appName", appName)
+		slog.Info("fnOS 应用正在启动，跳过", "app", appName)
 		return nil
 	}
 
-	slog.Info("正在启动 fnOS 应用", "appName", appName)
+	slog.Info("正在启动 fnOS 应用", "app", appName)
 
 	cmd := exec.Command(i.appcenterCLIPath, "start", appName)
 	cmd.Stdout = os.Stdout
@@ -218,7 +218,7 @@ func (i *Installer) StartApp(appName string) error {
 
 // StopApp stops an installed application
 func (i *Installer) StopApp(appName string) error {
-	slog.Info("正在停止 fnOS 应用", "appName", appName)
+	slog.Info("正在停止 fnOS 应用", "app", appName)
 
 	cmd := exec.Command(i.appcenterCLIPath, "stop", appName)
 	cmd.Stdout = os.Stdout
@@ -237,7 +237,7 @@ func (i *Installer) IsAppStarting(appName string) bool {
 	cmd := exec.Command(i.appcenterCLIPath, "status", appName)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		slog.Debug("检查应用状态失败", "appName", appName, "error", err, "output", strings.TrimSpace(string(output)))
+		slog.Debug("检查应用状态失败", "app", appName, "error", err, "output", strings.TrimSpace(string(output)))
 		return false
 	}
 
@@ -271,7 +271,7 @@ func (i *Installer) checkAppInstalled(appName string) (bool, error) {
 			if len(parts) >= 2 {
 				installedApp := strings.TrimSpace(parts[1])
 				if installedApp == appName {
-					slog.Debug("应用已安装", "appName", appName)
+					slog.Debug("应用已安装", "app", appName)
 					return true, nil
 				}
 			}

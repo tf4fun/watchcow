@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/events"
 	"github.com/moby/moby/api/types/network"
 
 	"watchcow/internal/app"
@@ -1216,6 +1217,51 @@ func TestProcessStopUpdatesRegistryOnlyAfterSuccessfulStop(t *testing.T) {
 			monitor.processStop(&AppOperation{ContainerID: "container-id"})
 			if got := registry.Get("watchcow.web").Status; got != test.wantStatus {
 				t.Fatalf("registry status = %q, want %q", got, test.wantStatus)
+			}
+		})
+	}
+}
+
+func TestProcessStopSkipsAlreadyStoppedApp(t *testing.T) {
+	installer := &fakeAppInstaller{}
+	registry := app.NewRegistry()
+	registry.Register(&app.App{AppName: "watchcow.web", Status: app.StatusStopped})
+	monitor := &Monitor{installer: installer, registry: registry}
+	monitor.containers.Store("container-id", &ContainerState{
+		ContainerID: "container-id",
+		AppName:     "watchcow.web",
+		Installed:   true,
+	})
+
+	monitor.processStop(&AppOperation{ContainerID: "container-id"})
+	if len(installer.stopCalls) != 0 {
+		t.Fatalf("stop calls = %v, want none for an already stopped app", installer.stopCalls)
+	}
+}
+
+func TestOnlyDieEventQueuesAppStop(t *testing.T) {
+	for _, test := range []struct {
+		action    events.Action
+		wantQueue bool
+	}{
+		{action: "stop", wantQueue: false},
+		{action: "die", wantQueue: true},
+	} {
+		t.Run(string(test.action), func(t *testing.T) {
+			monitor := &Monitor{opQueue: make(chan *AppOperation, 2)}
+			monitor.containers.Store("container-id", &ContainerState{ContainerID: "container-id", State: "running"})
+
+			monitor.handleDockerEvent(context.Background(), events.Message{
+				Action: test.action,
+				Actor:  events.Actor{ID: "container-id", Attributes: map[string]string{"name": "web"}},
+			})
+
+			v, _ := monitor.containers.Load("container-id")
+			if got := v.(*ContainerState).State; got != "exited" {
+				t.Fatalf("container state = %q, want exited", got)
+			}
+			if got := len(monitor.opQueue) == 1; got != test.wantQueue {
+				t.Fatalf("queued stop = %v, want %v", got, test.wantQueue)
 			}
 		})
 	}
