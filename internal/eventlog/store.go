@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -43,14 +42,6 @@ const (
 	maxMessageBytes   = 2048
 	maxAttrValueBytes = 512
 	maxAttrs          = 32
-
-	// RepeatWindow is how long identical app messages are folded into the
-	// first occurrence instead of being stored (and written to disk) again.
-	// Periodic retries, e.g. the 15s reconciler, would otherwise flood the
-	// log and keep the NAS disks awake.
-	RepeatWindow = time.Hour
-	// maxRepeatKeys bounds the repeat-detection index.
-	maxRepeatKeys = 512
 )
 
 // Attr is a key/value detail attached to an entry.
@@ -67,12 +58,6 @@ type Entry struct {
 	Category string    `json:"category"`
 	Message  string    `json:"msg"`
 	Attrs    []Attr    `json:"attrs,omitempty"`
-
-	// Repeat is the number of identical messages folded into this entry
-	// after it was recorded, LastTime the time of the newest one. They are
-	// kept in memory only.
-	Repeat   int       `json:"-"`
-	LastTime time.Time `json:"-"`
 }
 
 // Query selects entries from the store.
@@ -83,11 +68,6 @@ type Query struct {
 	Limit    int    // maximum entries returned (newest first); 0 = no limit
 }
 
-type repeatState struct {
-	id    uint64    // entry the repeats are folded into
-	first time.Time // when that entry was recorded
-}
-
 // Store is a concurrency-safe ring buffer of entries.
 type Store struct {
 	mu     sync.Mutex
@@ -95,8 +75,6 @@ type Store struct {
 	head   int     // index of the oldest entry
 	size   int     // number of entries in buf
 	nextID uint64
-
-	repeats map[string]repeatState
 
 	path     string
 	file     *os.File
@@ -113,7 +91,6 @@ func NewStore(capacity int, path string) *Store {
 	s := &Store{
 		buf:      make([]Entry, capacity),
 		nextID:   1,
-		repeats:  make(map[string]repeatState),
 		path:     path,
 		maxBytes: defaultMaxFileBytes,
 	}
@@ -125,28 +102,11 @@ func NewStore(capacity int, path string) *Store {
 }
 
 // Add records an entry, assigning its ID and (when unset) timestamp.
-//
-// An app message identical to one recorded less than RepeatWindow ago is not
-// stored again; the earlier entry's Repeat counter is increased instead and
-// that entry is returned.
 func (s *Store) Add(e Entry) Entry {
 	normalize(&e)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if e.Category == CategoryApp {
-		key := signature(e)
-		if st, ok := s.repeats[key]; ok && e.Time.Sub(st.first) < RepeatWindow {
-			if prev := s.findByID(st.id); prev != nil {
-				prev.Repeat++
-				prev.LastTime = e.Time
-				return *prev
-			}
-		}
-		s.pruneRepeats(e.Time)
-		s.repeats[key] = repeatState{id: s.nextID, first: e.Time}
-	}
 
 	e.ID = s.nextID
 	s.nextID++
@@ -216,31 +176,6 @@ func (s *Store) push(e Entry) {
 	s.head = (s.head + 1) % len(s.buf)
 }
 
-// findByID returns the buffered entry with the given ID, or nil when it has
-// been evicted. IDs increase from oldest to newest.
-func (s *Store) findByID(id uint64) *Entry {
-	i := sort.Search(s.size, func(i int) bool { return s.at(i).ID >= id })
-	if i < s.size && s.at(i).ID == id {
-		return s.at(i)
-	}
-	return nil
-}
-
-func (s *Store) pruneRepeats(now time.Time) {
-	if len(s.repeats) < maxRepeatKeys {
-		return
-	}
-	for key, st := range s.repeats {
-		if now.Sub(st.first) >= RepeatWindow || s.findByID(st.id) == nil {
-			delete(s.repeats, key)
-		}
-	}
-	if len(s.repeats) >= maxRepeatKeys {
-		// Still full of fresh keys: start over rather than grow unbounded.
-		clear(s.repeats)
-	}
-}
-
 // --- helpers ---------------------------------------------------------------
 
 func normalize(e *Entry) {
@@ -280,22 +215,6 @@ func TruncateString(s string, max int) string {
 		cut--
 	}
 	return s[:cut] + "…"
-}
-
-func signature(e Entry) string {
-	var b strings.Builder
-	b.WriteString(e.Level)
-	b.WriteByte(0)
-	b.WriteString(e.Category)
-	b.WriteByte(0)
-	b.WriteString(e.Message)
-	for _, a := range e.Attrs {
-		b.WriteByte(0)
-		b.WriteString(a.Key)
-		b.WriteByte('=')
-		b.WriteString(a.Value)
-	}
-	return b.String()
 }
 
 func matches(e *Entry, search string) bool {

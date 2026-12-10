@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf8"
 )
 
@@ -50,58 +49,15 @@ func TestQueryFilters(t *testing.T) {
 	}
 }
 
-func TestRepeatedAppMessagesAreFolded(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "events.jsonl")
-	s := NewStore(10, path)
-	defer s.Close()
-	start := time.Now()
-
-	first := s.Add(Entry{Time: start, Level: LevelInfo, Message: "waiting", Attrs: []Attr{{"app", "a"}}})
-	s.Add(Entry{Time: start.Add(time.Second), Level: LevelInfo, Message: "other"})
-	for i := 1; i <= 3; i++ {
-		e := s.Add(Entry{Time: start.Add(time.Duration(i) * 15 * time.Second), Level: LevelInfo, Message: "waiting", Attrs: []Attr{{"app", "a"}}})
-		if e.ID != first.ID || e.Repeat != i {
-			t.Fatalf("repeat %d: got ID %d repeat %d", i, e.ID, e.Repeat)
-		}
+func TestIdenticalMessagesAreAllRecorded(t *testing.T) {
+	s := NewStore(10, "")
+	first := s.Add(Entry{Level: LevelInfo, Message: "正在安装 fnOS 应用", Attrs: []Attr{{"app", "a"}}})
+	second := s.Add(Entry{Level: LevelInfo, Message: "正在安装 fnOS 应用", Attrs: []Attr{{"app", "a"}}})
+	if first.ID == second.ID {
+		t.Fatalf("identical messages share an entry: %+v %+v", first, second)
 	}
-	// Different attributes, a different category or level are not repeats.
-	s.Add(Entry{Time: start.Add(time.Minute), Level: LevelInfo, Message: "waiting", Attrs: []Attr{{"app", "b"}}})
-	s.Add(Entry{Time: start.Add(time.Minute), Level: LevelWarn, Message: "waiting", Attrs: []Attr{{"app", "a"}}})
-	s.Add(Entry{Time: start.Add(time.Minute), Category: CategoryDocker, Message: "容器已启动"})
-	s.Add(Entry{Time: start.Add(time.Minute), Category: CategoryDocker, Message: "容器已启动"})
-
-	got, total := s.Query(Query{})
-	if total != 6 {
-		t.Fatalf("total = %d, want 6: %+v", total, got)
-	}
-	folded := got[len(got)-1]
-	if folded.Repeat != 3 || !folded.LastTime.Equal(start.Add(45*time.Second)) {
-		t.Fatalf("folded entry: %+v", folded)
-	}
-
-	// Repeats are not written to disk.
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n := strings.Count(string(data), `"msg":"waiting"`); n != 3 {
-		t.Fatalf("persisted %d waiting lines, want 3", n)
-	}
-
-	// After the window the message is recorded again.
-	e := s.Add(Entry{Time: start.Add(RepeatWindow), Level: LevelInfo, Message: "waiting", Attrs: []Attr{{"app", "a"}}})
-	if e.ID == first.ID || e.Repeat != 0 {
-		t.Fatalf("after window: %+v", e)
-	}
-}
-
-func TestRepeatOfEvictedEntryIsRecordedAgain(t *testing.T) {
-	s := NewStore(2, "")
-	first := s.Add(Entry{Message: "x"})
-	s.Add(Entry{Message: "y"})
-	s.Add(Entry{Message: "z"}) // evicts x
-	if e := s.Add(Entry{Message: "x"}); e.ID == first.ID {
-		t.Fatalf("evicted entry was reused: %+v", e)
+	if _, total := s.Query(Query{}); total != 2 {
+		t.Fatalf("total = %d, want 2", total)
 	}
 }
 

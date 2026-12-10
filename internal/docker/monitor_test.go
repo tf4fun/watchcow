@@ -1061,7 +1061,7 @@ func TestBlockedDashboardConfigIsNotQueued(t *testing.T) {
 	monitor := &Monitor{opQueue: make(chan *AppOperation, 1)}
 	monitor.queueStoredConfigOperation("web", "web", nil, &StoredConfig{
 		AppName: "watchcow.web", LastError: "需要配置端口",
-	})
+	}, false)
 	if len(monitor.opQueue) != 0 {
 		t.Fatal("dashboard config requiring user input was queued for installation")
 	}

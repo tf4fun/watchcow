@@ -53,12 +53,14 @@ go run ./cmd/debug-generator
 - Listens to Docker daemon events via Docker API
 - Maintains operation queue for serializing appcenter-cli calls
 - Tracks container states (installed/not installed)
-- Event handling: start → install/start app, stop/die → stop app, destroy → uninstall app
+- Event handling: start → install/start app, die → stop app (stop only marks the container exited; docker stop emits both), destroy → uninstall app
+- Periodic check (`runReconciler`, every 15s) compares in-memory state only; when everything agrees it queues, logs and writes nothing (appcenter-cli `list` results are cached until the next operation). Mismatches are queued through `queueReconcileOperation`, which skips work already queued or still in backoff
+- Retry backoff (`docker/retry.go`): failures are reported with `operationFailed(key, …)` (logs `error`, `failures`, `retry_in`) and cleared with `operationSucceeded` (logs "重试成功" after failures). Waits after consecutive failures: 15s, 1m, 5m, 30m, 2h, 6h, then 24h. Keys: `start:<container>`, `stop:<container>`, `uninstall:<app>`. Docker events and dashboard actions always run at once and reset the backoff (container start, saved config, dashboard delete); state is in memory only
 
 **1b. Run Log (`internal/eventlog/`, `internal/server/logs.go`)**
 - `Store` is a fixed-size ring buffer (2000 entries) persisted as JSON lines (`$TRIM_PKGVAR/events.jsonl`, rotated at 2 MB, restored on startup). Messages and attribute values are truncated (2 KB / 512 B) so lines stay small
-- Identical `app` messages (same level, message and attributes) within `RepeatWindow` (1 h) are folded into the first entry's in-memory `Repeat` counter and not written again, so periodic retries (15s reconciler) neither flood the log nor keep NAS disks awake
-- Log messages are written in Chinese (the users are Chinese); attribute keys stay English (`app`, `container`, `error`…) so `events.jsonl` stays stable and greppable. The log page shows Chinese labels from `attrLabels` in `server/logs.go`; add a label there when introducing a new key. Keep volatile values (temp dirs, durations) out of Info-level app messages, otherwise repeats cannot be folded
+- Every entry is stored as is (no folding of repeats). Disk writes are kept rare at the source instead: the periodic check is silent while state agrees and failed operations back off up to 24h (see Docker Monitor)
+- Log messages are written in Chinese (the users are Chinese); attribute keys stay English (`app`, `container`, `error`…) so `events.jsonl` stays stable and greppable. The log page shows Chinese labels from `attrLabels` in `server/logs.go`; add a label there when introducing a new key.
 - `Handler` is a slog tee installed in `cmd/watchcow/main.go`: every slog record becomes an entry. Add `eventlog.CategoryKey, eventlog.CategoryDocker|CategoryWeb` attributes to file a record under a category; the default is `app`
 - Docker events: `Monitor.eventLogger` (`docker/eventlog.go`) logs every container event (except `exec_*`); only start/stop/die/destroy are passed on to `handleDockerEvent`. A non-zero exit within 2 min of a `kill` event (docker stop/kill/restart) is logged as INFO, otherwise as WARN
 - Web operations: `DashboardHandler.logRequests` middleware logs through the logger given with `server.WithEventLog` (so they also reach stdout); polling endpoints (`/containers`, `/logs/entries`) are skipped, handlers add details with `noteRequest`

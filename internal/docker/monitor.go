@@ -139,6 +139,14 @@ type Monitor struct {
 	pendingUninstalls  map[string]bool   // appName -> durable orphan cleanup intent
 	labelRevisionsPath string
 	inventoryReady     atomic.Bool // true after Docker returned one authoritative container list
+
+	// Consecutive failures and queued work, for the periodic check's backoff
+	retries retryTracker
+
+	// appcenter-cli list results used by the periodic check, cleared after
+	// every operation so that an unchanged system costs no process spawns
+	installedMu    sync.Mutex
+	installedCache map[string]bool
 }
 
 const labelRevisionsFilename = "label-revisions.json"
@@ -509,6 +517,8 @@ func (m *Monitor) SetConfigProvider(provider ConfigProvider) {
 // Called by dashboard after saving config.
 // If app is already installed, it will be uninstalled first then reinstalled with new config.
 func (m *Monitor) TriggerInstall(containerID string, storedConfig *StoredConfig) {
+	// Saving a config is a fresh attempt.
+	m.retries.reset(startRetryKey(containerID))
 	// Get container state
 	v, ok := m.containers.Load(containerID)
 	if !ok {
@@ -791,30 +801,67 @@ func (m *Monitor) runOperationWorker(ctx context.Context) {
 		case <-m.stopCh:
 			return
 		case op := <-m.opQueue:
-			switch op.Type {
-			case "container_start":
-				m.processContainerStart(ctx, op)
-
-			case "dashboard_install":
-				m.processDashboardInstall(ctx, op)
-
-			case "dashboard_reinstall":
-				m.processDashboardReinstall(ctx, op)
-
-			case "stop":
-				m.processStop(op)
-
-			case "destroy":
-				m.processDestroy(op)
-
-			case "dashboard_uninstall":
-				m.processDashboardUninstall(op)
-
-			case "orphan_uninstall":
-				m.processOrphanUninstall(op)
-			}
+			m.runOperation(ctx, op)
 		}
 	}
+}
+
+func (m *Monitor) runOperation(ctx context.Context, op *AppOperation) {
+	defer func() {
+		m.retries.end(operationRetryKey(op))
+		m.clearInstalledCache()
+	}()
+	switch op.Type {
+	case "container_start":
+		m.processContainerStart(ctx, op)
+
+	case "dashboard_install":
+		m.processDashboardInstall(ctx, op)
+
+	case "dashboard_reinstall":
+		m.processDashboardReinstall(ctx, op)
+
+	case "stop":
+		m.processStop(op)
+
+	case "destroy":
+		m.processDestroy(op)
+
+	case "dashboard_uninstall":
+		m.processDashboardUninstall(op)
+
+	case "orphan_uninstall":
+		m.processOrphanUninstall(op)
+	}
+}
+
+// cachedIsAppInstalled answers IsAppInstalled for the periodic check from a
+// cache that lives until the next operation runs.
+func (m *Monitor) cachedIsAppInstalled(appName string) bool {
+	if m.installer == nil {
+		return false
+	}
+	m.installedMu.Lock()
+	if installed, ok := m.installedCache[appName]; ok {
+		m.installedMu.Unlock()
+		return installed
+	}
+	m.installedMu.Unlock()
+
+	installed := m.installer.IsAppInstalled(appName)
+	m.installedMu.Lock()
+	if m.installedCache == nil {
+		m.installedCache = make(map[string]bool)
+	}
+	m.installedCache[appName] = installed
+	m.installedMu.Unlock()
+	return installed
+}
+
+func (m *Monitor) clearInstalledCache() {
+	m.installedMu.Lock()
+	m.installedCache = nil
+	m.installedMu.Unlock()
 }
 
 // processContainerStart handles container start - check if installed, start or generate
@@ -851,7 +898,7 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 	} else {
 		appName = getAppNameFromLabels(op.Labels, op.ContainerName)
 		if m.labelAppHasMultipleOwners(op.ContainerID, appName) {
-			slog.Error("多个容器使用同一个标签应用名，已跳过；请设置唯一的 watchcow.appname", "app", appName, "container", op.ContainerName)
+			m.operationFailed(startRetryKey(op.ContainerID), slog.LevelError, "多个容器使用同一个标签应用名，已跳过；请设置唯一的 watchcow.appname", nil, "app", appName, "container", op.ContainerName)
 			return
 		}
 	}
@@ -912,10 +959,11 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 		if m.installer != nil {
 			m.registry.UpdateStatus(appName, app.StatusInstalled)
 			if err := m.installer.StartApp(appName); err != nil {
-				slog.Error("启动 fnOS 应用失败", "app", appName, "error", err)
+				m.operationFailed(startRetryKey(op.ContainerID), slog.LevelError, "启动 fnOS 应用失败", err, "app", appName)
 				m.registry.UpdateStatus(appName, app.StatusStopped)
 			} else {
 				m.registry.UpdateStatus(appName, app.StatusRunning)
+				m.operationSucceeded(startRetryKey(op.ContainerID), "app", appName)
 			}
 		}
 		return
@@ -943,8 +991,7 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 	}
 
 	if err != nil {
-		slog.Error("生成 fnOS 应用失败", "container", op.ContainerName, "error", err)
-		m.recordDashboardFailure(op.StoredConfig, err)
+		m.applyFailed(op, "生成 fnOS 应用失败", err, "container", op.ContainerName)
 		return
 	}
 	if op.StoredConfig != nil {
@@ -975,8 +1022,7 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 	slog.Info("正在安装 fnOS 应用", "app", config.AppName)
 	if m.installer != nil {
 		if err := m.installer.InstallLocal(appDir, op.Labels); err != nil {
-			slog.Error("安装 fnOS 应用失败", "app", config.AppName, "error", err)
-			m.recordDashboardFailure(op.StoredConfig, err)
+			m.applyFailed(op, "安装 fnOS 应用失败", err, "app", config.AppName)
 		} else {
 			m.clearAppOwnership(config.AppName, op.ContainerID)
 			m.updateContainerState(op.ContainerID, nil, func(state *ContainerState) {
@@ -1000,6 +1046,8 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 				}
 			}
 			slog.Info("fnOS 应用安装成功", "app", config.AppName)
+			m.operationSucceeded(startRetryKey(op.ContainerID), "app", config.AppName)
+			m.retries.reset(uninstallRetryKey(config.AppName))
 		}
 	}
 	os.RemoveAll(appDir)
@@ -1034,6 +1082,13 @@ func (m *Monitor) isCurrentStoredConfig(config *StoredConfig) bool {
 		return false
 	}
 	return current.Revision == config.Revision
+}
+
+// applyFailed handles a failure to bring up a container's app: it is logged
+// with its retry schedule and, for dashboard configs, shown in the panel.
+func (m *Monitor) applyFailed(op *AppOperation, msg string, err error, args ...any) {
+	m.operationFailed(startRetryKey(op.ContainerID), slog.LevelError, msg, err, args...)
+	m.recordDashboardFailure(op.StoredConfig, err)
 }
 
 func (m *Monitor) recordDashboardFailure(config *StoredConfig, err error) {
@@ -1206,11 +1261,12 @@ func (m *Monitor) processStop(op *AppOperation) {
 	if m.installer != nil {
 		// installer.StopApp logs "正在停止 fnOS 应用" itself.
 		if err := m.installer.StopApp(state.AppName); err != nil {
-			slog.Error("停止 fnOS 应用失败", "app", state.AppName, "error", err)
+			m.operationFailed(stopRetryKey(op.ContainerID), slog.LevelError, "停止 fnOS 应用失败", err, "app", state.AppName)
 			return
 		}
 		m.registry.UpdateStatus(state.AppName, app.StatusStopped)
 		slog.Info("fnOS 应用已停用", "app", state.AppName)
+		m.operationSucceeded(stopRetryKey(op.ContainerID), "app", state.AppName)
 	}
 }
 
@@ -1246,9 +1302,12 @@ func (m *Monitor) processDestroy(op *AppOperation) {
 		if m.installer != nil {
 			// installer.Uninstall logs "正在卸载 fnOS 应用" itself.
 			if err := m.installer.Uninstall(appName); err != nil {
-				slog.Error("容器删除后卸载 fnOS 应用失败", "app", appName, "error", err)
+				// The pending uninstall record makes the periodic check retry.
+				m.operationFailed(uninstallRetryKey(appName), slog.LevelError, "容器删除后卸载 fnOS 应用失败", err, "app", appName)
 			} else if err := m.clearLabelRevision(appName); err != nil {
 				slog.Error("卸载后清除标签版本记录失败", "app", appName, "error", err)
+			} else {
+				m.operationSucceeded(uninstallRetryKey(appName), "app", appName)
 			}
 		} else if err := m.clearLabelRevision(appName); err != nil {
 			slog.Error("无安装器时清除待卸载记录失败", "app", appName, "error", err)
@@ -1263,13 +1322,13 @@ func (m *Monitor) reconcileContainerLifecycle() {
 		state := value.(*ContainerState)
 		switch state.State {
 		case "destroyed":
-			m.queueOperation(&AppOperation{Type: "destroy", ContainerID: state.ContainerID})
+			m.queueReconcileOperation(&AppOperation{Type: "destroy", ContainerID: state.ContainerID})
 			return true
 		case "exited":
 			if state.Installed {
 				registered := m.registry.Get(state.AppName)
 				if registered == nil || registered.Status != app.StatusStopped {
-					m.queueOperation(&AppOperation{Type: "stop", ContainerID: state.ContainerID})
+					m.queueReconcileOperation(&AppOperation{Type: "stop", ContainerID: state.ContainerID})
 				}
 			}
 			return true
@@ -1288,7 +1347,7 @@ func (m *Monitor) reconcileContainerLifecycle() {
 				if storedConfig != nil {
 					previousAppName = storedConfig.AppName
 				}
-				m.queueOperation(&AppOperation{
+				m.queueReconcileOperation(&AppOperation{
 					Type: "container_start", ContainerID: state.ContainerID, ContainerName: state.ContainerName,
 					Labels: maps.Clone(state.Labels), LabelRevision: revision, PreviousAppName: previousAppName,
 				})
@@ -1304,7 +1363,7 @@ func (m *Monitor) reconcileContainerLifecycle() {
 			registered = m.registry.Get(config.AppName)
 		}
 		if config != nil && (config.Deleting || config.Pending || !state.Installed || state.AppName != config.AppName || m.appliedLabelAppForContainer(state.ContainerName) != "" || registered == nil || registered.Status != app.StatusRunning) {
-			m.queueStoredConfigOperation(state.ContainerID, state.ContainerName, state.Labels, config)
+			m.queueStoredConfigOperation(state.ContainerID, state.ContainerName, state.Labels, config, true)
 		}
 		return true
 	})
@@ -1366,7 +1425,7 @@ func (m *Monitor) reconcileRemovalIntents() {
 				continue
 			}
 			queued[match.Config.AppName] = true
-			m.queueOperation(&AppOperation{
+			m.queueReconcileOperation(&AppOperation{
 				Type: "dashboard_uninstall", AppName: match.Config.AppName, ConfigKey: match.Key,
 			})
 		}
@@ -1379,7 +1438,7 @@ func (m *Monitor) reconcileRemovalIntents() {
 			if config == nil || config.Deleting || config.AppName == "" || desiredApps[config.AppName] {
 				continue
 			}
-			if !m.isPendingUninstall(config.AppName) && (m.installer == nil || !m.installer.IsAppInstalled(config.AppName)) {
+			if !m.isPendingUninstall(config.AppName) && !m.cachedIsAppInstalled(config.AppName) {
 				continue
 			}
 			if err := m.markPendingUninstall(config.AppName); err != nil {
@@ -1400,7 +1459,7 @@ func (m *Monitor) reconcileRemovalIntents() {
 			continue
 		}
 		queued[appName] = true
-		m.queueOperation(&AppOperation{Type: "orphan_uninstall", AppName: appName})
+		m.queueReconcileOperation(&AppOperation{Type: "orphan_uninstall", AppName: appName})
 	}
 }
 
@@ -1417,18 +1476,26 @@ func (m *Monitor) runReconciler(ctx context.Context) {
 			if !m.inventoryReady.Load() {
 				m.scanContainers(ctx)
 			}
+			// Everything below compares in-memory state; when it all agrees
+			// nothing is queued, logged or written.
+			m.pruneRetries()
 			m.reconcileContainerLifecycle()
 			m.reconcileRemovalIntents()
 		}
 	}
 }
 
-func (m *Monitor) queueStoredConfigOperation(containerID, containerName string, labels map[string]string, config *StoredConfig) {
+// queueStoredConfigOperation applies a dashboard config. periodic is true for
+// the periodic check, which honours the retry backoff and stays quiet about
+// configs waiting for the user.
+func (m *Monitor) queueStoredConfigOperation(containerID, containerName string, labels map[string]string, config *StoredConfig, periodic bool) {
 	if config == nil {
 		return
 	}
 	if config.LastError != "" && !config.Pending && !config.Deleting {
-		slog.Info("配置被阻塞，等待在配置面板中处理", "app", config.AppName, "error", config.LastError)
+		if !periodic {
+			slog.Info("配置被阻塞，等待在配置面板中处理", "app", config.AppName, "error", config.LastError)
+		}
 		return
 	}
 	op := &AppOperation{
@@ -1444,6 +1511,9 @@ func (m *Monitor) queueStoredConfigOperation(containerID, containerName string, 
 		op.AppName = config.AppName
 		op.ConfigKey = config.Key
 	}
+	if periodic && !m.retries.ready(operationRetryKey(op), time.Now()) {
+		return
+	}
 	if m.queueOperation(op) {
 		return
 	}
@@ -1457,10 +1527,15 @@ func (m *Monitor) queueStoredConfigOperation(containerID, containerName string, 
 // queueOperation sends an operation to the worker (fire and forget, no wait).
 // It returns false when the bounded queue cannot accept the operation.
 func (m *Monitor) queueOperation(op *AppOperation) bool {
+	// Mark the work queued before sending: the worker may finish it before
+	// this function would get to run again.
+	key := operationRetryKey(op)
+	m.retries.begin(key)
 	select {
 	case m.opQueue <- op:
 		return true
 	default:
+		m.retries.end(key)
 		slog.Warn("操作队列已满，丢弃该操作", "type", op.Type, "app", op.AppName)
 		return false
 	}
@@ -1473,13 +1548,11 @@ func (m *Monitor) Start(ctx context.Context) {
 	// Start operation worker for serializing all state changes
 	go m.runOperationWorker(ctx)
 
-	// Initial scan to process existing containers
-	m.scanContainers(ctx)
-	m.reconcileRemovalIntents()
-	go m.runReconciler(ctx)
-
-	// Start listening to Docker events for real-time updates
+	// listenToDockerEvents scans the existing containers once its event
+	// subscription is active, so nothing that happens meanwhile is missed.
+	// Scanning here as well would queue every container start twice.
 	go m.listenToDockerEvents(ctx)
+	go m.runReconciler(ctx)
 }
 
 // listenToDockerEvents listens to Docker daemon events
@@ -1561,6 +1634,8 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 	switch event.Action {
 	case "start":
 		slog.Debug("容器已启动", "container", containerName, "id", containerID)
+		// Starting the container over is a fresh attempt.
+		m.retries.reset(startRetryKey(containerID), stopRetryKey(containerID))
 
 		// Inspect container to get full info
 		inspect, err := m.cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
@@ -1609,7 +1684,7 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 				PreviousAppName: previousAppName,
 			})
 		} else if storedConfig != nil {
-			m.queueStoredConfigOperation(containerID, containerName, info.Config.Labels, storedConfig)
+			m.queueStoredConfigOperation(containerID, containerName, info.Config.Labels, storedConfig, false)
 		}
 
 	case "stop", "die":
@@ -1868,7 +1943,7 @@ func (m *Monitor) scanContainers(ctx context.Context) bool {
 			})
 		} else if storedConfig != nil {
 			slog.Info("发现面板配置的容器", "container", containerName)
-			m.queueStoredConfigOperation(containerID, containerName, ctr.Labels, storedConfig)
+			m.queueStoredConfigOperation(containerID, containerName, ctr.Labels, storedConfig, false)
 		}
 	}
 	m.inventoryReady.Store(true)
@@ -2093,6 +2168,7 @@ func (m *Monitor) TriggerUninstall(containerID, appName, configKey string) {
 	}
 
 	slog.Info("正在从面板提交应用卸载", "app", appName)
+	m.retries.reset(uninstallRetryKey(appName))
 
 	if !m.queueOperation(&AppOperation{
 		Type:        "dashboard_uninstall",
@@ -2111,12 +2187,12 @@ func (m *Monitor) processDashboardUninstall(op *AppOperation) {
 		return
 	}
 	if m.labelSourceOwnsApp(appName) {
-		slog.Info("应用由标签配置接管，跳过面板卸载", "app", appName)
+		m.operationFailed(uninstallRetryKey(appName), slog.LevelWarn, "应用由标签配置接管，跳过面板卸载", nil, "app", appName)
 		m.recordDashboardDeleteFailure(op.ConfigKey, "应用当前由 labels 配置接管，无法从 Dashboard 卸载")
 		return
 	}
 	if m.appHasActiveDesiredOwner(appName) {
-		slog.Info("应用仍被另一个活动配置使用，跳过面板卸载", "app", appName)
+		m.operationFailed(uninstallRetryKey(appName), slog.LevelWarn, "应用仍被另一个活动配置使用，跳过面板卸载", nil, "app", appName)
 		m.recordDashboardDeleteFailure(op.ConfigKey, "应用仍由另一个活动配置使用，无法卸载")
 		return
 	}
@@ -2136,7 +2212,7 @@ func (m *Monitor) processDashboardUninstall(op *AppOperation) {
 	// Uninstall from fnOS
 	if m.installer != nil && m.installer.IsAppInstalled(appName) {
 		if err := m.installer.Uninstall(appName); err != nil {
-			slog.Error("配置面板卸载失败", "app", appName, "error", err)
+			m.operationFailed(uninstallRetryKey(appName), slog.LevelError, "配置面板卸载失败", err, "app", appName)
 			m.recordFailedUninstallStatus(appName, err)
 			m.recordDashboardDeleteFailure(op.ConfigKey, err.Error())
 			return
@@ -2164,12 +2240,13 @@ func (m *Monitor) processDashboardUninstall(op *AppOperation) {
 	})
 	if m.configProvider != nil && op.ConfigKey != "" {
 		if err := m.configProvider.CompleteDelete(appName); err != nil {
-			slog.Error("完成面板配置删除失败", "app", appName, "error", err)
+			m.operationFailed(uninstallRetryKey(appName), slog.LevelError, "完成面板配置删除失败", err, "app", appName)
 			return
 		}
 	}
 
 	slog.Info("配置面板卸载已完成", "app", appName)
+	m.operationSucceeded(uninstallRetryKey(appName), "app", appName)
 }
 
 func (m *Monitor) processOrphanUninstall(op *AppOperation) {
@@ -2179,7 +2256,7 @@ func (m *Monitor) processOrphanUninstall(op *AppOperation) {
 	}
 	if m.installer != nil && m.installer.IsAppInstalled(appName) {
 		if err := m.installer.Uninstall(appName); err != nil {
-			slog.Error("卸载孤立 fnOS 应用失败", "app", appName, "error", err)
+			m.operationFailed(uninstallRetryKey(appName), slog.LevelError, "卸载孤立 fnOS 应用失败", err, "app", appName)
 			m.recordFailedUninstallStatus(appName, err)
 			return
 		}
@@ -2187,8 +2264,10 @@ func (m *Monitor) processOrphanUninstall(op *AppOperation) {
 	m.registry.Unregister(appName)
 	m.clearAppOwnership(appName, "")
 	if err := m.clearLabelRevision(appName); err != nil {
-		slog.Error("完成孤立应用清理失败", "app", appName, "error", err)
+		m.operationFailed(uninstallRetryKey(appName), slog.LevelError, "完成孤立应用清理失败", err, "app", appName)
+		return
 	}
+	m.operationSucceeded(uninstallRetryKey(appName), "app", appName)
 }
 
 func (m *Monitor) appHasActiveDesiredOwner(appName string) bool {
@@ -2248,9 +2327,8 @@ func (m *Monitor) processDashboardReinstall(ctx context.Context, op *AppOperatio
 	slog.Info("正在卸载旧应用以便重新安装", "app", oldAppName)
 	if oldAppName != "" && m.installer != nil {
 		if err := m.installer.Uninstall(oldAppName); err != nil {
-			slog.Error("卸载失败，无法重新安装", "app", oldAppName, "error", err)
 			m.recordFailedUninstallStatus(oldAppName, err)
-			m.recordDashboardFailure(op.StoredConfig, err)
+			m.applyFailed(op, "卸载失败，无法重新安装", err, "app", oldAppName)
 			return
 		}
 	}
@@ -2279,9 +2357,8 @@ func (m *Monitor) processDashboardReinstall(ctx context.Context, op *AppOperatio
 	if oldAppName != desiredAppName && desiredAppName != "" && m.installer != nil && m.installer.IsAppInstalled(desiredAppName) {
 		slog.Info("同步前先移除过期的应用包", "app", desiredAppName)
 		if err := m.installer.Uninstall(desiredAppName); err != nil {
-			slog.Error("过期应用包卸载失败，无法完成同步", "app", desiredAppName, "error", err)
 			m.recordFailedUninstallStatus(desiredAppName, err)
-			m.recordDashboardFailure(op.StoredConfig, err)
+			m.applyFailed(op, "过期应用包卸载失败，无法完成同步", err, "app", desiredAppName)
 			return
 		}
 		m.registry.Unregister(desiredAppName)

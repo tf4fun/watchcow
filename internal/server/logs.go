@@ -210,7 +210,6 @@ type logRow struct {
 	Clock     string    // time of day
 	ShortDate string    // month-day, set only for entries not from today
 	Title     string    // full timestamp for the tooltip
-	LastClock string    // time of the newest folded repeat
 	Label     string    // human readable category
 }
 
@@ -263,6 +262,8 @@ var attrLabels = map[string]string{
 	"size":            "大小",
 	"filename":        "文件名",
 	"retry":           "重试",
+	"failures":        "连续失败",
+	"retry_in":        "下次重试",
 	"has_icon":        "含图标",
 	"content_changed": "内容已变更",
 }
@@ -300,13 +301,6 @@ func newLogRow(e eventlog.Entry, now time.Time) logRow {
 		row.ShortDate = t.Format("01-02")
 		if y != now.Year() {
 			row.ShortDate = t.Format("2006-01-02")
-		}
-	}
-	if e.Repeat > 0 {
-		last := e.LastTime.In(now.Location())
-		row.LastClock = last.Format("15:04:05")
-		if last.YearDay() != t.YearDay() || last.Year() != t.Year() {
-			row.LastClock = last.Format("01-02 15:04:05")
 		}
 	}
 	return row

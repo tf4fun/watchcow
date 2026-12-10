@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -84,7 +85,7 @@ func findAppcenterCLI() (string, error) {
 func (i *Installer) InstallLocal(appDir string, labels map[string]string) error {
 	slog.Debug("正在通过 appcenter-cli 安装 fnOS 应用", "appDir", appDir)
 
-	volume := i.resolveInstallVolume(labels)
+	volume := i.resolveInstallVolume(manifestAppName(appDir), labels)
 	args := []string{"install-local", "--volume", volume}
 
 	cmd := exec.Command(i.appcenterCLIPath, args...)
@@ -106,19 +107,33 @@ func (i *Installer) InstallLocal(appDir string, labels map[string]string) error 
 	return nil
 }
 
-func (i *Installer) resolveInstallVolume(labels map[string]string) string {
+func (i *Installer) resolveInstallVolume(appName string, labels map[string]string) string {
 	if volume := installVolumeFromLabels(labels); volume != "" {
-		slog.Info("使用标签指定的安装存储卷", "label", installVolumeLabel, "volume", volume)
+		slog.Info("使用标签指定的安装存储卷", "app", appName, "label", installVolumeLabel, "volume", volume)
 		return volume
 	}
 
 	if volume := i.defaultInstallVolume(); volume != "" {
-		slog.Info("使用 appcenter-cli 的默认安装存储卷", "volume", volume)
+		slog.Info("使用 appcenter-cli 的默认安装存储卷", "app", appName, "volume", volume)
 		return volume
 	}
 
-	slog.Info("未配置安装存储卷，使用默认存储卷", "volume", fallbackInstallVolume)
+	slog.Info("未配置安装存储卷，使用默认存储卷", "app", appName, "volume", fallbackInstallVolume)
 	return fallbackInstallVolume
+}
+
+// manifestAppName reads the appname of the package in appDir, for logging.
+func manifestAppName(appDir string) string {
+	data, err := os.ReadFile(filepath.Join(appDir, "manifest"))
+	if err != nil {
+		return ""
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if name, ok := strings.CutPrefix(strings.TrimSpace(line), "appname="); ok {
+			return strings.TrimSpace(name)
+		}
+	}
+	return ""
 }
 
 func installVolumeFromLabels(labels map[string]string) string {

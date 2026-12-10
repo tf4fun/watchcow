@@ -192,7 +192,7 @@ func TestWithEventLogRecordsOperationsThroughLogger(t *testing.T) {
 	}
 }
 
-func TestLogEntriesShowMoreAndRepeats(t *testing.T) {
+func TestLogEntriesShowMore(t *testing.T) {
 	h, store := newLogTestServer(t)
 	for i := 0; i < logPageLimit+5; i++ {
 		store.Add(eventlog.Entry{Category: eventlog.CategoryDocker, Message: fmt.Sprintf("event %d", i)})
@@ -211,13 +211,6 @@ func TestLogEntriesShowMoreAndRepeats(t *testing.T) {
 		if got := logLimitFromRequest(r); got < logPageLimit || got > eventlog.DefaultCapacity {
 			t.Errorf("limit %q -> %d", raw, got)
 		}
-	}
-
-	store.Add(eventlog.Entry{Message: "retrying"})
-	store.Add(eventlog.Entry{Message: "retrying"})
-	body = doRequest(h, "GET", "/logs/entries?category=app", nil).Body.String()
-	if !strings.Contains(body, "重复 1 次") {
-		t.Errorf("repeat badge missing: %s", body)
 	}
 }
 
