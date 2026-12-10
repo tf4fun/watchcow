@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    {{template "head_assets" .}}
+    <title>WatchCow 运行日志</title>
+</head>
+<body class="dashboard-shell">
+    {{template "sidebar" .}}
+    <main class="dashboard-main">
+        <div class="dashboard-container">
+            <header class="view-header">
+                <div>
+                    <h2 class="view-title">运行日志</h2>
+                    <p class="view-subtitle">Docker 事件、页面操作与软件自身消息</p>
+                </div>
+            </header>
+
+            <form id="log-filter" class="log-toolbar" autocomplete="off" onsubmit="return false"
+                  hx-get="logs/entries" hx-target="#log-list" hx-swap="innerHTML"
+                  hx-trigger="load, input delay:200ms, refresh, every {{.Refresh}} [watchcowLogs.canRefresh()]">
+                <input type="hidden" name="limit" id="log-limit" value="{{.Limit}}">
+                <div class="select">
+                    <select name="category" aria-label="日志来源">
+                        <option value=""{{if eq .Filter.Category ""}} selected{{end}}>全部来源</option>
+                        <option value="docker"{{if eq .Filter.Category "docker"}} selected{{end}}>Docker 事件</option>
+                        <option value="web"{{if eq .Filter.Category "web"}} selected{{end}}>页面操作</option>
+                        <option value="app"{{if eq .Filter.Category "app"}} selected{{end}}>软件消息</option>
+                    </select>
+                </div>
+                <div class="select">
+                    <select name="level" aria-label="日志级别">
+                        <option value=""{{if eq .Filter.Level ""}} selected{{end}}>全部级别</option>
+                        <option value="INFO"{{if eq .Filter.Level "INFO"}} selected{{end}}>信息及以上</option>
+                        <option value="WARN"{{if eq .Filter.Level "WARN"}} selected{{end}}>警告及以上</option>
+                        <option value="ERROR"{{if eq .Filter.Level "ERROR"}} selected{{end}}>仅错误</option>
+                    </select>
+                </div>
+                <input class="input log-search" type="search" name="q" value="{{.Filter.Search}}" placeholder="搜索容器、应用或关键字" aria-label="搜索日志">
+                <label class="log-auto">
+                    <input type="checkbox" id="log-auto" checked>
+                    <span>自动刷新</span>
+                </label>
+            </form>
+
+            <div id="log-list" class="log-surface" aria-live="off">
+                <div class="loading-state" aria-label="正在加载日志">
+                    <div class="loading-bar"></div>
+                </div>
+            </div>
+        </div>
+    </main>
+    <script>
+        window.watchcowLogs = {
+            form: function () { return document.getElementById('log-filter'); },
+            // Poll only while auto refresh is on, the page is visible and the
+            // user is not selecting text in the list (a swap would drop it).
+            canRefresh: function () {
+                if (!document.getElementById('log-auto').checked || document.visibilityState !== 'visible') {
+                    return false;
+                }
+                var sel = window.getSelection();
+                if (sel && !sel.isCollapsed) {
+                    var list = document.getElementById('log-list');
+                    if (list.contains(sel.anchorNode) || list.contains(sel.focusNode)) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            more: function (limit) {
+                document.getElementById('log-limit').value = limit;
+                htmx.trigger(this.form(), 'refresh');
+            }
+        };
+        // Catch up right away when the page becomes visible again.
+        document.addEventListener('visibilitychange', function () {
+            if (document.visibilityState === 'visible' && document.getElementById('log-auto').checked) {
+                htmx.trigger(window.watchcowLogs.form(), 'refresh');
+            }
+        });
+    </script>
+</body>
+</html>

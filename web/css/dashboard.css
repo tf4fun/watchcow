@@ -38,25 +38,76 @@ textarea {
     letter-spacing: 0;
 }
 
-.dashboard-topbar {
-    position: sticky;
-    top: 0;
-    z-index: 20;
-    border-bottom: 1px solid var(--wc-border);
-    background: rgba(255, 255, 255, 0.96);
-}
-
 .dashboard-container {
-    width: min(1180px, calc(100% - 40px));
+    width: min(1180px, calc(100% - 48px));
     margin: 0 auto;
 }
 
-.dashboard-topbar-inner {
-    min-height: 68px;
+/* Sidebar navigation */
+body.dashboard-shell {
+    display: grid;
+    grid-template-columns: 224px minmax(0, 1fr);
+    align-items: start;
+}
+
+.app-sidebar {
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+    padding: 20px 14px;
+    border-right: 1px solid var(--wc-border);
+    background: var(--wc-surface);
+}
+
+.app-sidebar .brand-lockup {
+    padding: 0 6px;
+}
+
+.sidebar-nav {
+    display: grid;
+    gap: 4px;
+}
+
+.sidebar-link {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 24px;
+    gap: 10px;
+    height: 40px;
+    padding: 0 12px;
+    border-radius: 8px;
+    color: var(--wc-text-muted);
+    font-size: 14px;
+    font-weight: 600;
+    text-decoration: none;
+}
+
+.sidebar-link:hover {
+    background: var(--wc-surface-muted);
+    color: var(--wc-text);
+}
+
+.sidebar-link.is-active {
+    background: var(--wc-accent-soft);
+    color: var(--wc-accent-strong);
+}
+
+.sidebar-link:focus-visible {
+    outline: 2px solid var(--wc-accent);
+    outline-offset: 1px;
+}
+
+.sidebar-icon {
+    width: 18px;
+    height: 18px;
+    flex: 0 0 18px;
+}
+
+.sidebar-meta {
+    margin-top: auto;
+    padding: 0 6px;
 }
 
 .brand-lockup {
@@ -116,12 +167,13 @@ textarea {
 }
 
 .dashboard-main {
+    min-width: 0;
     padding: 30px 0 48px;
 }
 
 #main-content {
     min-height: 280px;
-    scroll-margin-top: 76px;
+    scroll-margin-top: 24px;
 }
 
 .loading-state {
@@ -767,17 +819,234 @@ textarea {
     font-size: 11px;
 }
 
+/* Run log */
+.log-toolbar {
+    margin-bottom: 14px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+}
+
+.log-search {
+    flex: 1 1 220px;
+    max-width: 360px;
+}
+
+.log-auto {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--wc-text-muted);
+    font-size: 13px;
+    cursor: pointer;
+    user-select: none;
+}
+
+.log-auto input {
+    accent-color: var(--wc-accent);
+}
+
+.log-surface {
+    min-height: 200px;
+    overflow: hidden;
+    border: 1px solid var(--wc-border);
+    border-radius: 8px;
+    background: var(--wc-surface);
+    box-shadow: var(--wc-shadow);
+}
+
+.log-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.log-row {
+    display: grid;
+    grid-template-columns: 76px 58px 84px minmax(0, 1fr);
+    align-items: start;
+    gap: 12px;
+    padding: 10px 16px;
+    border-bottom: 1px solid #edf1ee;
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+.log-row:hover {
+    background: var(--wc-surface-muted);
+}
+
+.log-row.is-WARN {
+    background: #fffaf0;
+}
+
+.log-row.is-ERROR {
+    background: #fff6f6;
+}
+
+.log-time {
+    color: var(--wc-text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.log-date {
+    display: block;
+    font-size: 11px;
+    line-height: 1.3;
+}
+
+.log-level,
+.log-source {
+    justify-self: start;
+    padding: 0 8px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 20px;
+    white-space: nowrap;
+}
+
+.log-level {
+    background: #eef1ef;
+    color: var(--wc-text-muted);
+}
+
+.log-level.level-INFO {
+    background: var(--wc-info-soft);
+    color: var(--wc-info);
+}
+
+.log-level.level-WARN {
+    background: var(--wc-warning-soft);
+    color: var(--wc-warning);
+}
+
+.log-level.level-ERROR {
+    background: var(--wc-danger-soft);
+    color: var(--wc-danger);
+}
+
+.log-source {
+    background: #f1f3f2;
+    color: var(--wc-text);
+}
+
+.log-source.source-docker {
+    background: var(--wc-info-soft);
+    color: var(--wc-info);
+}
+
+.log-source.source-web {
+    background: var(--wc-accent-soft);
+    color: var(--wc-accent-strong);
+}
+
+.log-body {
+    min-width: 0;
+}
+
+.log-message {
+    color: var(--wc-text);
+    overflow-wrap: anywhere;
+}
+
+.log-attrs {
+    margin-left: 6px;
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px 6px;
+    vertical-align: middle;
+}
+
+.log-attr {
+    padding: 0 6px;
+    border-radius: 4px;
+    background: #f1f3f2;
+    color: var(--wc-text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    line-height: 19px;
+    overflow-wrap: anywhere;
+}
+
+.log-attr-key {
+    margin-right: 4px;
+    color: var(--wc-text-muted);
+}
+
+.log-attr-key::after {
+    content: "=";
+}
+
+.log-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 0;
+    padding: 10px 16px;
+    background: var(--wc-surface-muted);
+    color: var(--wc-text-muted);
+    font-size: 12px;
+}
+
+.log-empty {
+    padding: 56px 18px;
+}
+
 @media (max-width: 768px) {
     .dashboard-container {
         width: min(100% - 24px, 1180px);
     }
 
-    .dashboard-topbar-inner {
-        min-height: 60px;
+    body.dashboard-shell {
+        display: block;
     }
 
-    .topbar-meta {
+    .app-sidebar {
+        z-index: 20;
+        height: auto;
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 10px 12px;
+        border-right: 0;
+        border-bottom: 1px solid var(--wc-border);
+    }
+
+    .app-sidebar .brand-lockup {
+        padding: 0;
+    }
+
+    .app-sidebar .brand-context,
+    .sidebar-meta {
         display: none;
+    }
+
+    .sidebar-nav {
+        grid-auto-flow: column;
+        gap: 2px;
+    }
+
+    .sidebar-link {
+        height: 36px;
+        padding: 0 10px;
+    }
+
+    .log-row {
+        grid-template-columns: auto auto minmax(0, 1fr);
+        row-gap: 6px;
+    }
+
+    .log-body {
+        grid-column: 1 / -1;
+    }
+
+    .log-search {
+        flex-basis: 100%;
     }
 
     .dashboard-main {

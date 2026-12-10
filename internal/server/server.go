@@ -55,7 +55,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	// Remove stale socket file if exists
 	if _, err := os.Stat(s.socketPath); err == nil {
-		slog.Debug("Removing stale socket file", "path", s.socketPath)
+		slog.Debug("正在删除残留的 socket 文件", "path", s.socketPath)
 		if err := os.Remove(s.socketPath); err != nil {
 			return fmt.Errorf("failed to remove stale socket: %w", err)
 		}
@@ -74,7 +74,7 @@ func (s *Server) Start(ctx context.Context) error {
 		return fmt.Errorf("failed to set socket permissions: %w", err)
 	}
 
-	slog.Info("Unix socket server started", "path", s.socketPath)
+	slog.Info("Unix socket 服务已启动", "path", s.socketPath)
 
 	// Signal that server is ready
 	close(s.ready)
@@ -110,7 +110,7 @@ func (s *Server) Stop(ctx context.Context) error {
 // shutdown performs graceful shutdown of HTTP server
 func (s *Server) shutdown() error {
 	s.stopOnce.Do(func() {
-		slog.Info("Shutting down Unix socket server...")
+		slog.Info("正在关闭 Unix socket 服务...")
 
 		// Stop monitor
 		if s.monitor != nil {
@@ -121,14 +121,14 @@ func (s *Server) shutdown() error {
 		defer cancel()
 
 		if err := s.httpServer.Shutdown(ctx); err != nil {
-			slog.Warn("HTTP server shutdown error", "error", err)
+			slog.Warn("关闭 HTTP 服务出错", "error", err)
 			s.stopErr = err
 		}
 
 		// Remove socket file
 		if s.socketPath != "" {
 			if err := os.Remove(s.socketPath); err != nil && !os.IsNotExist(err) {
-				slog.Warn("Failed to remove socket file", "path", s.socketPath, "error", err)
+				slog.Warn("删除 socket 文件失败", "path", s.socketPath, "error", err)
 			}
 		}
 	})

@@ -1,0 +1,31 @@
+{{if .Rows}}
+<ol class="log-list">
+    {{range .Rows}}
+    <li class="log-row is-{{.Level}} is-{{.Category}}">
+        <time class="log-time" datetime="{{.Time.Format "2006-01-02T15:04:05Z07:00"}}" title="{{.Title}}">{{.Clock}}{{if .ShortDate}}<span class="log-date">{{.ShortDate}}</span>{{end}}</time>
+        <span class="log-level level-{{.Level}}">{{.Level}}</span>
+        <span class="log-source source-{{.Category}}">{{.Label}}</span>
+        <div class="log-body">
+            <span class="log-message">{{.Message}}</span>
+            {{if .Attrs}}
+            <span class="log-attrs">
+                {{range .Attrs}}<span class="log-attr"><span class="log-attr-key" title="{{.Key}}">{{.Label}}</span>{{.Value}}</span>{{end}}
+            </span>
+            {{end}}
+        </div>
+    </li>
+    {{end}}
+</ol>
+<div class="log-footer">
+    <span>
+    {{if gt .Total .Shown}}显示最新 {{.Shown}} 条，共 {{.Total}} 条{{if .Filtered}}匹配记录{{else}}记录{{end}}
+    {{else}}共 {{.Total}} 条{{if .Filtered}}匹配记录{{else}}记录{{end}}{{end}}
+    </span>
+    {{if .NextLimit}}<button type="button" class="button is-small log-more" onclick="watchcowLogs.more({{.NextLimit}})">显示更多</button>{{end}}
+</div>
+{{else}}
+<div class="empty-state log-empty">
+    <strong>{{if .Filtered}}没有匹配的日志{{else}}暂无日志{{end}}</strong>
+    <span>{{if .Filtered}}调整来源、级别或关键字后重试。{{else}}Docker 事件和操作记录会显示在这里。{{end}}</span>
+</div>
+{{end}}

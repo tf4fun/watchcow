@@ -12,11 +12,20 @@ import (
 
 	"watchcow/internal/cgi"
 	"watchcow/internal/docker"
+	"watchcow/internal/eventlog"
 	"watchcow/internal/server"
 )
 
 // fallbackSocketPath is used when TRIM_PKGVAR is not set
 const fallbackSocketPath = "/tmp/watchcow/watchcow.sock"
+
+// getEventLogPath returns where the run log is persisted so it survives restarts.
+func getEventLogPath() string {
+	if pkgVar := os.Getenv("TRIM_PKGVAR"); pkgVar != "" {
+		return filepath.Join(pkgVar, "events.jsonl")
+	}
+	return "/tmp/watchcow/events.jsonl"
+}
 
 // getDefaultSocketPath returns socket path based on environment
 func getDefaultSocketPath() string {
@@ -68,12 +77,14 @@ func runServerMode(socketPath string, debug bool) {
 	opts := &slog.HandlerOptions{
 		Level: logLevel,
 	}
-	logHandler := slog.NewTextHandler(os.Stdout, opts)
+	// Tee every log record into the run log shown on the dashboard's log page.
+	eventStore := eventlog.NewStore(eventlog.DefaultCapacity, getEventLogPath())
+	defer eventStore.Close()
+	logHandler := eventlog.NewHandler(slog.NewTextHandler(os.Stdout, opts), eventStore)
 	logger := slog.New(logHandler)
 	slog.SetDefault(logger)
 
-	slog.Info("WatchCow - fnOS App Generator for Docker")
-	slog.Info("========================================")
+	slog.Info("WatchCow 正在启动：为 Docker 容器生成 fnOS 应用")
 
 	// Create context with signal handling
 	ctx, cancel := context.WithCancel(context.Background())
@@ -86,14 +97,14 @@ func runServerMode(socketPath string, debug bool) {
 	// Step 1: Create Docker monitor first
 	monitor, err := docker.NewMonitor()
 	if err != nil {
-		slog.Error("Failed to create Docker monitor", "error", err)
+		slog.Error("创建 Docker 监控失败", "error", err)
 		os.Exit(1)
 	}
 
 	// Step 2: Create dashboard storage and connect to monitor
 	dashboardStorage, err := server.NewDashboardStorage()
 	if err != nil {
-		slog.Error("Failed to create dashboard storage", "error", err)
+		slog.Error("创建配置存储失败", "error", err)
 		os.Exit(1)
 	}
 
@@ -103,9 +114,10 @@ func runServerMode(socketPath string, debug bool) {
 	// Step 3: Create HTTP handlers and router
 	redirectHandler := server.NewRedirectHandler(monitor.Registry())
 
-	dashboardHandler, err := server.NewDashboardHandler(dashboardStorage, monitor, monitor)
+	dashboardHandler, err := server.NewDashboardHandler(dashboardStorage, monitor, monitor,
+		server.WithEventLog(eventStore, logger))
 	if err != nil {
-		slog.Error("Failed to create dashboard handler", "error", err)
+		slog.Error("创建配置面板失败", "error", err)
 		os.Exit(1)
 	}
 
@@ -117,7 +129,7 @@ func runServerMode(socketPath string, debug bool) {
 	// Step 4: Start server (which will start monitor after socket is ready)
 	go func() {
 		if err := srv.Start(ctx); err != nil {
-			slog.Error("Server error", "error", err)
+			slog.Error("服务出错", "error", err)
 			cancel()
 		}
 	}()
@@ -125,17 +137,14 @@ func runServerMode(socketPath string, debug bool) {
 	// Wait for server to be ready
 	<-srv.Ready()
 
-	slog.Info("Monitoring started (Press Ctrl+C to stop)")
-	slog.Info("")
-	slog.Info("To enable fnOS app generation for a container, add these labels:")
-	slog.Info("  watchcow.enable: \"true\"")
-	slog.Info("  watchcow.display_name: \"Your App Name\"")
-	slog.Info("  watchcow.service_port: \"8080\"")
-	slog.Info("")
+	slog.Info("监控已启动")
+	// One entry instead of several console lines, so the run log stays tidy.
+	slog.Info("为容器添加 Docker 标签即可生成 fnOS 应用，也可以在配置面板中配置",
+		"labels", `watchcow.enable="true" watchcow.display_name="应用名称" watchcow.service_port="8080"`)
 
 	// Wait for shutdown signal
 	<-sigChan
-	slog.Info("Shutting down...")
+	slog.Info("正在关闭...")
 
 	// Stop server (which stops monitor too)
 	srv.Stop(context.Background())
