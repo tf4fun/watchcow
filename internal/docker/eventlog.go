@@ -17,6 +17,27 @@ import (
 // as requested rather than as a crash.
 const stopRequestWindow = 2 * time.Minute
 
+type killSignalKind int
+
+const (
+	killOther killSignalKind = iota // a signal that does not stop the container
+	killStop                        // a graceful stop signal (docker stop)
+	killForce                       // SIGKILL (stop timeout or docker kill)
+)
+
+// killKind classifies the signal attribute of a kill event. Docker reports
+// it as a number; names are accepted too. An empty value is treated as a
+// stop because the signal is unknown.
+func killKind(signal string) killSignalKind {
+	switch signal {
+	case "", "15", "SIGTERM", "2", "SIGINT", "3", "SIGQUIT":
+		return killStop
+	case "9", "SIGKILL":
+		return killForce
+	}
+	return killOther
+}
+
 // drivesAppLifecycle reports whether handleDockerEvent acts on the event.
 func drivesAppLifecycle(action events.Action) bool {
 	switch action {
@@ -55,20 +76,33 @@ func describeDockerEvent(event events.Message, stopRequested bool) (desc dockerE
 	case "start":
 		desc.Message = "容器已启动"
 	case "stop":
-		desc.Message = "容器已停止"
+		// Sent when a docker stop request returns, in no fixed order with
+		// die. die already reports the exit, so this one is detail only.
+		desc.Level = slog.LevelDebug
+		desc.Message = "停止命令已完成"
 	case "restart":
 		desc.Message = "容器已重启"
 	case "kill":
-		desc.Message = "容器收到终止信号"
+		// docker stop sends SIGTERM (or the image's STOPSIGNAL) and SIGKILL
+		// after the timeout; docker kill sends SIGKILL.
+		switch killKind(event.Actor.Attributes["signal"]) {
+		case killStop:
+			desc.Message = "容器正在停止"
+		case killForce:
+			desc.Message = "容器正在被强制停止"
+		default:
+			desc.Message = "容器收到信号"
+		}
 	case "die":
 		code := event.Actor.Attributes["exitCode"]
 		switch {
+		case stopRequested:
+			// docker stop ends with 0, 143 (SIGTERM) or 137 (SIGKILL after
+			// the timeout); that is the expected outcome, not a crash. The
+			// exit code stays visible as an attribute.
+			desc.Message = "容器已停止"
 		case code == "" || code == "0":
 			desc.Message = "容器已退出"
-		case stopRequested:
-			// docker stop ends with 143 (SIGTERM) or 137 (SIGKILL after
-			// the timeout); that is the expected outcome, not a crash.
-			desc.Message = "容器已退出 (退出码 " + code + ")"
 		default:
 			desc.Level = slog.LevelWarn
 			desc.Message = "容器异常退出 (退出码 " + code + ")"
@@ -116,6 +150,10 @@ func (l *dockerEventLogger) stopRequested(event events.Message, now time.Time) b
 		return false
 	}
 	id := event.Actor.ID
+	if action == "kill" && killKind(event.Actor.Attributes["signal"]) == killOther {
+		// e.g. SIGHUP to reload config: the container keeps running.
+		return false
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if action == "kill" {
