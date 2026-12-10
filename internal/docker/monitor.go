@@ -18,11 +18,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/events"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/client"
-	"github.com/docker/go-connections/nat"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/events"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 
 	"watchcow/internal/app"
 	"watchcow/internal/fpkgen"
@@ -215,7 +214,7 @@ func (m *Monitor) updateContainerState(containerID string, create func() *Contai
 // NewMonitor creates a new Docker monitor
 func NewMonitor() (*Monitor, error) {
 	// Connect to Docker daemon
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Docker client: %w", err)
 	}
@@ -1097,10 +1096,11 @@ func (m *Monitor) clearAppOwnership(appName, exceptContainerID string) {
 // generateFromStoredConfig generates an app package from stored config.
 func (m *Monitor) generateFromStoredConfig(ctx context.Context, containerID string, storedCfg *StoredConfig) (*fpkgen.AppConfig, string, error) {
 	// Inspect container for runtime info
-	info, err := m.cli.ContainerInspect(ctx, containerID)
+	inspect, err := m.cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to inspect container: %w", err)
 	}
+	info := inspect.Container
 
 	config := appConfigFromStored(storedCfg, containerID, strings.TrimPrefix(info.Name, "/"), info.Config.Image)
 
@@ -1475,16 +1475,14 @@ func (m *Monitor) Start(ctx context.Context) {
 // listenToDockerEvents listens to Docker daemon events
 func (m *Monitor) listenToDockerEvents(ctx context.Context) {
 	// Set up event filters
-	eventFilters := filters.NewArgs()
-	eventFilters.Add("type", "container")
-	eventFilters.Add("event", "start")
-	eventFilters.Add("event", "stop")
-	eventFilters.Add("event", "die")
-	eventFilters.Add("event", "destroy")
+	eventFilters := make(client.Filters).
+		Add("type", string(events.ContainerEventType)).
+		Add("event", "start", "stop", "die", "destroy")
 
-	eventChan, errChan := m.cli.Events(ctx, events.ListOptions{
+	eventStream := m.cli.Events(ctx, client.EventsListOptions{
 		Filters: eventFilters,
 	})
+	eventChan, errChan := eventStream.Messages, eventStream.Err
 	// The subscription is active before this catch-up scan, so events that race
 	// with the scan remain queued and are applied afterward. This closes gaps
 	// between the initial scan and subscription, and after reconnects.
@@ -1548,11 +1546,12 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 		slog.Info("Container started", "container", containerName, "id", containerID)
 
 		// Inspect container to get full info
-		info, err := m.cli.ContainerInspect(ctx, containerID)
+		inspect, err := m.cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 		if err != nil {
 			slog.Debug("Failed to inspect container", "container", containerName, "error", err)
 			return
 		}
+		info := inspect.Container
 
 		identityPorts, webPorts := extractPortMappings(info.NetworkSettings.Ports)
 		legacyPortOptions := legacyPortOptions(info.NetworkSettings.Ports)
@@ -1624,7 +1623,7 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 	}
 }
 
-func extractPortMappings(portMap nat.PortMap) (map[string]string, map[string]string) {
+func extractPortMappings(portMap network.PortMap) (map[string]string, map[string]string) {
 	identityPorts := make(map[string]string)
 	webPorts := make(map[string]string)
 	ports := sortedPublishedPorts(portMap)
@@ -1633,7 +1632,7 @@ func extractPortMappings(portMap nat.PortMap) (map[string]string, map[string]str
 		if hostPort == "" {
 			continue
 		}
-		identityPorts[port.Port()+"/"+port.Proto()] = hostPort
+		identityPorts[port.Port()+"/"+string(port.Proto())] = hostPort
 		if port.Proto() == "tcp" {
 			webPorts[port.Port()] = hostPort
 		}
@@ -1641,14 +1640,14 @@ func extractPortMappings(portMap nat.PortMap) (map[string]string, map[string]str
 	return identityPorts, webPorts
 }
 
-func sortedPublishedPorts(portMap nat.PortMap) []nat.Port {
-	ports := make([]nat.Port, 0, len(portMap))
+func sortedPublishedPorts(portMap network.PortMap) []network.Port {
+	ports := make([]network.Port, 0, len(portMap))
 	for port := range portMap {
 		ports = append(ports, port)
 	}
 	sort.Slice(ports, func(i, j int) bool {
-		if ports[i].Int() != ports[j].Int() {
-			return ports[i].Int() < ports[j].Int()
+		if ports[i].Num() != ports[j].Num() {
+			return ports[i].Num() < ports[j].Num()
 		}
 		if ports[i].Proto() == "tcp" && ports[j].Proto() != "tcp" {
 			return true
@@ -1661,7 +1660,7 @@ func sortedPublishedPorts(portMap nat.PortMap) []nat.Port {
 	return ports
 }
 
-func preferredHostPort(bindings []nat.PortBinding) string {
+func preferredHostPort(bindings []network.PortBinding) string {
 	candidates := sortedPortBindings(bindings)
 	if len(candidates) == 0 {
 		return ""
@@ -1669,8 +1668,8 @@ func preferredHostPort(bindings []nat.PortBinding) string {
 	return candidates[0].HostPort
 }
 
-func sortedPortBindings(bindings []nat.PortBinding) []nat.PortBinding {
-	candidates := make([]nat.PortBinding, 0, len(bindings))
+func sortedPortBindings(bindings []network.PortBinding) []network.PortBinding {
+	candidates := make([]network.PortBinding, 0, len(bindings))
 	for _, binding := range bindings {
 		if binding.HostPort != "" {
 			candidates = append(candidates, binding)
@@ -1680,12 +1679,12 @@ func sortedPortBindings(bindings []nat.PortBinding) []nat.PortBinding {
 		if candidates[i].HostPort != candidates[j].HostPort {
 			return lessPort(candidates[i].HostPort, candidates[j].HostPort)
 		}
-		return candidates[i].HostIP < candidates[j].HostIP
+		return candidates[i].HostIP.Compare(candidates[j].HostIP) < 0
 	})
 	return candidates
 }
 
-func legacyPortOptions(portMap nat.PortMap) map[string][]string {
+func legacyPortOptions(portMap network.PortMap) map[string][]string {
 	sets := make(map[string]map[string]bool)
 	for _, port := range sortedPublishedPorts(portMap) {
 		for _, binding := range sortedPortBindings(portMap[port]) {
@@ -1712,17 +1711,17 @@ func sortedPortOptions(sets map[string]map[string]bool) map[string][]string {
 	return options
 }
 
-func extractPorts(portMap nat.PortMap) map[string]string {
+func extractPorts(portMap network.PortMap) map[string]string {
 	_, webPorts := extractPortMappings(portMap)
 	return webPorts
 }
 
-func extractSummaryPortMappings(ports []container.Port) (map[string]string, map[string]string) {
+func extractSummaryPortMappings(ports []container.PortSummary) (map[string]string, map[string]string) {
 	return extractPortMappings(summaryPortMap(ports))
 }
 
-func summaryPortMap(ports []container.Port) nat.PortMap {
-	portMap := make(nat.PortMap)
+func summaryPortMap(ports []container.PortSummary) network.PortMap {
+	portMap := make(network.PortMap)
 	for _, published := range ports {
 		if published.PublicPort == 0 {
 			continue
@@ -1731,8 +1730,11 @@ func summaryPortMap(ports []container.Port) nat.PortMap {
 		if protocol == "" {
 			protocol = "tcp"
 		}
-		port := nat.Port(fmt.Sprintf("%d/%s", published.PrivatePort, protocol))
-		portMap[port] = append(portMap[port], nat.PortBinding{
+		port, ok := network.PortFrom(published.PrivatePort, network.IPProtocol(protocol))
+		if !ok {
+			continue
+		}
+		portMap[port] = append(portMap[port], network.PortBinding{
 			HostIP:   published.IP,
 			HostPort: fmt.Sprintf("%d", published.PublicPort),
 		})
@@ -1772,11 +1774,12 @@ func (m *Monitor) scanContainers(ctx context.Context) bool {
 		previousIDs[key.(string)] = true
 		return true
 	})
-	containers, err := m.cli.ContainerList(ctx, container.ListOptions{All: true})
+	listResult, err := m.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
 	if err != nil {
 		slog.Error("Failed to list containers", "error", err)
 		return false
 	}
+	containers := listResult.Items
 	slog.Info("Scanning existing containers...", "count", len(containers))
 
 	seenIDs := make(map[string]bool, len(containers))
@@ -1867,7 +1870,7 @@ func containerStateFromSummary(ctr container.Summary) *ContainerState {
 		ContainerID:       containerID,
 		ContainerName:     containerName,
 		Image:             ctr.Image,
-		State:             ctr.State,
+		State:             string(ctr.State),
 		Ports:             identityPorts,
 		WebPorts:          webPorts,
 		LegacyPortOptions: legacyPortOptions(summaryPorts),
