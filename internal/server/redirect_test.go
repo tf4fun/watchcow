@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -425,24 +427,25 @@ func TestLiveRedirectsBeforeFirstScan(t *testing.T) {
 	if err := storage.Set(cfg); err != nil {
 		t.Fatal(err)
 	}
-	// Reopen the store to simulate a cold process, then change the committed
-	// file through the original writer to verify both request paths read it.
+	// Reopen the store to simulate a cold process loading persisted routes
+	// without any background monitor scan, then mutate through the live store.
 	cold, err := NewDashboardStorage()
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.storage = cold
+	request("/redirect/watchcow.nginx/_", 200, "applied.example")
 	cfg.Pending, cfg.Revision = true, "new"
 	cfg.Entries[0].Redirect = "https://updated.example"
-	if err := storage.Set(cfg); err != nil {
+	if err := cold.Set(cfg); err != nil {
 		t.Fatal(err)
 	}
-	if err := storage.MarkFailed(string(cfg.Key), "new", "install failed"); err != nil {
+	if err := cold.MarkFailed(string(cfg.Key), "new", "install failed"); err != nil {
 		t.Fatal(err)
 	}
 	request("/containers", 200, "install failed")
 	request("/redirect/watchcow.nginx/_", 200, "applied.example")
-	if err := storage.MarkApplied(string(cfg.Key), "new"); err != nil {
+	if err := cold.MarkApplied(string(cfg.Key), "new"); err != nil {
 		t.Fatal(err)
 	}
 	request("/redirect/watchcow.nginx/_", 200, "updated.example")
@@ -451,9 +454,88 @@ func TestLiveRedirectsBeforeFirstScan(t *testing.T) {
 	request("/redirect/custom.redis/admin", 409, "多个容器")
 	request("/redirect/watchcow.nginx/_", 404, "App not found")
 	lister.err = errors.New("Docker is offline")
-	request("/containers", 503, "正在重试")
+	wList := httptest.NewRecorder()
+	router.ServeHTTP(wList, httptest.NewRequest("GET", "/containers", nil))
+	if wList.Code != 503 || wList.Header().Get("X-WatchCow-Retryable") != "1" || !strings.Contains(wList.Body.String(), "正在重试") {
+		t.Fatalf("/containers offline: status=%d header=%q body=%q", wList.Code, wList.Header().Get("X-WatchCow-Retryable"), wList.Body.String())
+	}
+	wForm := httptest.NewRecorder()
+	router.ServeHTTP(wForm, httptest.NewRequest("POST", "/containers/abc123456789", nil))
+	if wForm.Code != 503 || wForm.Header().Get("X-WatchCow-Retryable") != "" || wForm.Header().Get("HX-Retarget") != "#form-message" || wForm.Header().Get("HX-Reswap") != "innerHTML" || !strings.Contains(wForm.Body.String(), "请稍后重试") {
+		t.Fatalf("POST /containers/{id} offline should not mark retryable swap: status=%d header=%q", wForm.Code, wForm.Header().Get("X-WatchCow-Retryable"))
+	}
 	request("/redirect/custom.redis/admin", 503, "请稍后重试")
 	lister.err = nil
 	lister.containers = nil
 	request("/containers", 200, "未找到容器")
+}
+
+func TestCorruptStorageFallbackKeepsDashboardAndLabelRedirectsWorking(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("TRIM_PKGETC", tmpDir)
+	if err := os.WriteFile(filepath.Join(tmpDir, "dashboard.gob"), []byte("corrupt gob data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	storage, err := NewDashboardStorage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _, _ := setupTestHandler(t)
+	h.storage = storage
+	lister := h.lister.(*mockContainerLister)
+	lister.containers[1].Labels["watchcow.appname"] = "custom.redis"
+	lister.containers[1].Labels["watchcow.admin.redirect"] = "https://label.example"
+	router := NewRouter(NewRedirectHandler(h.ResolveRedirectApp), h)
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest("GET", "/containers", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "nginx") {
+		t.Fatalf("corrupt dashboard.gob broke /containers: status=%d", w.Code)
+	}
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest("GET", "/redirect/custom.redis/admin", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "label.example") {
+		t.Fatalf("corrupt dashboard.gob broke label redirect: status=%d", w.Code)
+	}
+	req := httptest.NewRequest("POST", "/containers/abc123", strings.NewReader("entry_port=8080"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != 500 || w.Header().Get("HX-Retarget") != "#form-message" || !strings.Contains(w.Body.String(), "暂停写入") {
+		t.Fatalf("save did not report read-only mode: %d %s", w.Code, w.Body)
+	}
+	if err := storage.Delete("unknown"); !errors.Is(err, errStorageReadOnly) {
+		t.Fatalf("delete bypassed read-only mode: %v", err)
+	}
+	data, err := os.ReadFile(storage.filePath)
+	if err != nil || string(data) != "corrupt gob data" || len(storage.List()) != 0 {
+		t.Fatalf("save mutated the broken store: data=%q err=%v", data, err)
+	}
+}
+
+func TestStoppedContainerLegacyRedirect(t *testing.T) {
+	h, storage, _ := setupTestHandler(t)
+	c := &h.lister.(*mockContainerLister).containers[0]
+	c.State = "exited"
+	c.IdentityPorts = map[string]string{"80/tcp": "8080"}
+	c.LegacyPortOptions = map[string][]string{"80": {"8080"}}
+	if err := storage.Set(&StoredConfig{Key: "nginx:alpine|80:8080", AppName: "watchcow.nginx", Entries: []StoredEntry{{Redirect: "https://legacy.example"}}}); err != nil {
+		t.Fatal(err)
+	}
+	resolve := func(want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		NewRouter(NewRedirectHandler(h.ResolveRedirectApp), h).ServeHTTP(w, httptest.NewRequest("GET", "/redirect/watchcow.nginx/_", nil))
+		if w.Code != want || (want == 200 && !strings.Contains(w.Body.String(), "legacy.example")) {
+			t.Fatalf("legacy redirect returned %d, want %d: %s", w.Code, want, w.Body)
+		}
+	}
+	resolve(200)
+	c.PortsIncomplete = true
+	c.IdentityPorts, c.Ports, c.LegacyPortOptions = map[string]string{}, nil, nil
+	resolve(503)
+	containers, err := h.listContainers(context.Background())
+	if err != nil || !containers[0].LegacyConfigConflict || containers[0].HasStoredConfig {
+		t.Fatalf("unresolved configuration not protected: %+v, %v", containers, err)
+	}
 }

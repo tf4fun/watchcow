@@ -59,7 +59,11 @@
     </article>
     {{end}}
 
-    {{if .LegacyConfigConflict}}
+    {{if .UnresolvedApps}}
+    <article class="message is-warning">
+        <div class="message-body">旧配置依赖 Docker 动态分配的端口。请启动容器后重新打开配置。</div>
+    </article>
+    {{else if .LegacyConfigConflict}}
     <article class="message is-warning">
         <div class="message-body">检测到多个历史配置。无法保存时，可先删除冲突配置后重新配置。</div>
     </article>
@@ -70,7 +74,7 @@
           hx-swap="innerHTML show:top"
           hx-encoding="multipart/form-data">
         <div class="form-body">
-            <div id="form-message"></div>
+            <div id="form-message" role="alert"></div>
 
             <section class="form-section">
                 <div class="section-heading">

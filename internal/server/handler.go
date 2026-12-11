@@ -147,12 +147,9 @@ func (h *DashboardHandler) listContainers(ctx context.Context) ([]ContainerInfo,
 		return nil, fmt.Errorf("读取 Docker 容器列表失败: %w", err)
 	}
 
-	// Read the atomically committed gob once, so every row uses the same
+	// Take one consistent in-memory snapshot so every row uses the same
 	// generation even when a config is saved during this request.
-	storage := &DashboardStorage{}
-	if err := storage.tryLoadFrom(h.storage.filePath); err != nil {
-		return nil, fmt.Errorf("读取面板配置失败: %w", err)
-	}
+	storage := h.storage.snapshot()
 
 	result := make([]ContainerInfo, 0, len(containers))
 	legacyCandidates := make([][]ContainerKey, len(containers))
@@ -184,6 +181,18 @@ func (h *DashboardHandler) listContainers(ctx context.Context) ([]ContainerInfo,
 			Key:            key,
 			HasLabelConfig: hasLabelConfig,
 			ConfigKey:      key,
+		}
+		if c.PortsIncomplete {
+			legacyCandidates[i] = nil
+			if len(namedCandidates[i]) == 0 && !hasLabelConfig {
+				for key, config := range storage.configs {
+					if docker.IsUnnamedConfigForImage(string(key), c.Image) {
+						legacyClaims[key]++
+						info.UnresolvedApps = append(info.UnresolvedApps, config.AppName)
+					}
+				}
+				info.LegacyConfigConflict = len(info.UnresolvedApps) > 0
+			}
 		}
 		if storage.Has(key) {
 			exactKeys[key] = true
@@ -343,6 +352,7 @@ func (h *DashboardHandler) handleContainerList(w http.ResponseWriter, r *http.Re
 	data := containerListData{Containers: containers, Unavailable: err != nil}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err != nil {
+		w.Header().Set("X-WatchCow-Retryable", "1")
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
 	if err := h.tmpl.ExecuteTemplate(w, "container_list", data); err != nil {
@@ -401,6 +411,9 @@ func (h *DashboardHandler) handleContainerForm(w http.ResponseWriter, r *http.Re
 
 // handleContainerSave saves the container configuration.
 func (h *DashboardHandler) handleContainerSave(w http.ResponseWriter, r *http.Request) {
+	// HTMX should replace only the message on an error so the user's edits survive.
+	w.Header().Set("HX-Retarget", "#form-message")
+	w.Header().Set("HX-Reswap", "innerHTML")
 	ctx := r.Context()
 
 	containerID := chi.URLParam(r, "id")
@@ -419,6 +432,10 @@ func (h *DashboardHandler) handleContainerSave(w http.ResponseWriter, r *http.Re
 
 	if container.HasLabelConfig {
 		h.renderError(w, http.StatusForbidden, "标签配置的容器无法修改")
+		return
+	}
+	if len(container.UnresolvedApps) > 0 {
+		h.renderError(w, http.StatusConflict, "请先启动容器，待 Docker 分配端口后再保存配置")
 		return
 	}
 	if container.LegacyConfigConflict && !container.HasStoredConfig {
@@ -551,7 +568,11 @@ func (h *DashboardHandler) handleContainerSave(w http.ResponseWriter, r *http.Re
 	// Save
 	if err := h.storage.Replace(container.LegacyConfigKeys, config); err != nil {
 		slog.Error("保存配置失败", "key", key, "error", err)
-		h.renderError(w, http.StatusInternalServerError, "保存配置失败")
+		message := "保存配置失败，请稍后重试"
+		if errors.Is(err, errStorageReadOnly) {
+			message = errStorageReadOnly.Error()
+		}
+		h.renderError(w, http.StatusInternalServerError, message)
 		return
 	}
 
@@ -564,7 +585,9 @@ func (h *DashboardHandler) handleContainerSave(w http.ResponseWriter, r *http.Re
 		h.trigger.TriggerInstall(containerID, dockerConfig)
 	}
 
-	// Return success message
+	// Let the form target the main content on success.
+	w.Header().Del("HX-Retarget")
+	w.Header().Del("HX-Reswap")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write([]byte(`<article class="notification is-success">
 	<p>配置已保存！</p>

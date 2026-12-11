@@ -144,6 +144,7 @@ type ContainerInfo struct {
 	Key                  ContainerKey      // Canonical protocol-qualified container key
 	ConfigKey            ContainerKey      // Selected exact or unambiguous legacy config key
 	LegacyConfigKeys     []ContainerKey    // Legacy keys uniquely owned by this container
+	UnresolvedApps       []string          // Possible legacy owners until Docker assigns dynamic ports again
 	LegacyConfigConflict bool              // Legacy candidates exist but cannot be selected safely
 	HasLabelConfig       bool              // watchcow.enable=true in labels
 	HasStoredConfig      bool              // Has config in dashboard storage

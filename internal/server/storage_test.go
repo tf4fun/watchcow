@@ -299,6 +299,39 @@ func TestDashboardStorage_Persistence(t *testing.T) {
 	}
 }
 
+func TestDashboardStorageRestoredFileAllowsWritesOnRestart(t *testing.T) {
+	t.Setenv("TRIM_PKGETC", t.TempDir())
+	s, err := NewDashboardStorage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := &StoredConfig{Key: "nginx|@web", AppName: "watchcow.web"}
+	if err := s.Set(config); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := os.ReadFile(s.filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.filePath, backup[:len(backup)/2], 0600); err != nil {
+		t.Fatal(err)
+	}
+	broken, err := NewDashboardStorage()
+	if err != nil || !errors.Is(broken.Set(config), errStorageReadOnly) {
+		t.Fatalf("truncated configuration accepted for writing: %v", err)
+	}
+	if err := os.WriteFile(s.filePath, backup, 0600); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := NewDashboardStorage()
+	if err != nil || !restored.Has(config.Key) {
+		t.Fatalf("restored backup not loaded: %v", err)
+	}
+	if err := restored.Set(config); err != nil {
+		t.Fatalf("restored storage remains read-only: %v", err)
+	}
+}
+
 func TestDashboardStorage_GetByKey(t *testing.T) {
 	tmpDir := t.TempDir()
 	os.Setenv("TRIM_PKGETC", tmpDir)

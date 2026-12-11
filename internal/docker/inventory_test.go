@@ -152,3 +152,185 @@ func TestListAllContainersReadsDockerBeforeMonitorStarts(t *testing.T) {
 		t.Fatal("offline Docker was reported as an empty inventory")
 	}
 }
+
+type migrateTrackingConfigProvider struct {
+	mapConfigProvider
+	migrations []string
+}
+
+func (p *migrateTrackingConfigProvider) MigrateLegacy(oldKey, newKey string) (*StoredConfig, error) {
+	p.migrations = append(p.migrations, oldKey+"->"+newKey)
+	return p.mapConfigProvider.MigrateLegacy(oldKey, newKey)
+}
+
+func TestScanContainersPreservesStoppedContainerPortsAndSkipsMigration(t *testing.T) {
+	var rows []container.Summary
+	redisInspect := `{"HostConfig":{"PortBindings":{"6379/tcp":[{"HostPort":"16379"}]}}}`
+	cli, err := client.New(client.WithAPIVersion("1.52"), client.WithHTTPClient(&http.Client{
+		Transport: inventoryTransport(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(req.URL.Path, "/red123456789abcdef/json") {
+				if redisInspect == "" {
+					return nil, errors.New("inspect unavailable")
+				}
+				rec.WriteString(redisInspect)
+				return rec.Result(), nil
+			}
+			if strings.HasSuffix(req.URL.Path, "/web123456789abcdef/json") {
+				rec.WriteString(`{"HostConfig":{"PortBindings":{"80/tcp":[{"HostPort":"8080"}]}}}`)
+				return rec.Result(), nil
+			}
+			if strings.HasSuffix(req.URL.Path, "/cld123456789abcdef/json") {
+				rec.WriteString(`{"HostConfig":{}}`)
+				return rec.Result(), nil
+			}
+			if err := json.NewEncoder(rec).Encode(rows); err != nil {
+				return nil, err
+			}
+			return rec.Result(), nil
+		}),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	provider := &migrateTrackingConfigProvider{
+		mapConfigProvider: mapConfigProvider{
+			"nginx:alpine|@web;80/tcp:8080": {
+				Key: "nginx:alpine|@web;80/tcp:8080", AppName: "watchcow.web",
+				Entries: []StoredEntry{{Port: "8080"}},
+			},
+			"redis:alpine|6379:16379": {
+				Key: "redis:alpine|6379:16379", AppName: "watchcow.redis",
+				Entries: []StoredEntry{{Port: "16379"}},
+			},
+			"nginx:alpine|@cold;80/tcp:9090": {
+				Key: "nginx:alpine|@cold;80/tcp:9090", AppName: "watchcow.cold",
+				Entries: []StoredEntry{{Port: "9090"}},
+			},
+		},
+	}
+	installer := &fakeAppInstaller{installedApps: map[string]bool{
+		"watchcow.web": true, "watchcow.redis": true, "watchcow.cold": true,
+	}}
+	m := &Monitor{
+		cli: cli, installer: installer, registry: app.NewRegistry(), opQueue: make(chan *AppOperation, 16),
+		configProvider:       provider,
+		confirmRemovalsAfter: time.Now().Add(-time.Second),
+	}
+	m.containers.Store("web123456789", &ContainerState{
+		ContainerID: "web123456789", ContainerName: "web", Image: "nginx:alpine", State: "running",
+		Ports: map[string]string{"80/tcp": "8080"}, WebPorts: map[string]string{"80": "8080"},
+		LegacyPortOptions: map[string][]string{"80": {"8080"}},
+		AppName:           "watchcow.web", Installed: true,
+	})
+	m.registry.Register(&app.App{AppName: "watchcow.web", Status: app.StatusStopped})
+	m.registry.Register(&app.App{AppName: "watchcow.redis", Status: app.StatusStopped})
+
+	// Docker ContainerList omits Ports for exited containers.
+	rows = []container.Summary{
+		{ID: "web123456789abcdef", Names: []string{"/web"}, Image: "nginx:alpine", State: "exited"},
+		{ID: "red123456789abcdef", Names: []string{"/redis"}, Image: "redis:alpine", State: "exited"},
+		{ID: "cld123456789abcdef", Names: []string{"/cold"}, Image: "nginx:alpine", State: "exited"},
+	}
+
+	ctx := context.Background()
+	list, err := m.ListAllContainers(ctx)
+	if err != nil || len(list) != 3 || list[1].IdentityPorts["6379/tcp"] != "16379" || !MatchesCompatibleContainerKey("redis:alpine|6379:16379", list[1].Image, list[1].IdentityPorts, list[1].LegacyPortOptions) {
+		t.Fatalf("cold live lookup lost legacy redis identity: %+v, %v", list, err)
+	}
+	m.scanContainers(ctx)
+	for len(m.opQueue) > 0 {
+		m.runOperation(ctx, <-m.opQueue)
+	}
+
+	if len(provider.migrations) != 0 {
+		t.Fatalf("stopped containers triggered MigrateLegacy: %v", provider.migrations)
+	}
+	if len(installer.uninstallCalls) != 0 {
+		t.Fatalf("stopped containers were uninstalled as orphans: %v", installer.uninstallCalls)
+	}
+	v, _ := m.containers.Load("web123456789")
+	if got := v.(*ContainerState).Ports["80/tcp"]; got != "8080" {
+		t.Fatalf("web stopped ports were wiped: %+v", v.(*ContainerState).Ports)
+	}
+	v, _ = m.containers.Load("red123456789")
+	if got := v.(*ContainerState).Ports["6379/tcp"]; got != "16379" {
+		t.Fatalf("redis stopped ports were wiped: %+v", v.(*ContainerState).Ports)
+	}
+	if !m.inventoryReady.Load() || !m.appHasActiveDesiredOwner("watchcow.redis") {
+		t.Fatal("completed cold scan lost the stopped container's application")
+	}
+
+	// Docker can release a dynamically assigned port on stop. Never invent a
+	// host port or infer that the legacy app may be removed from this row.
+	redisInspect = `{"HostConfig":{"PortBindings":{"6379/tcp":[{"HostPort":"0"}]}}}`
+	list, err = m.ListAllContainers(ctx)
+	if err != nil || !list[1].PortsIncomplete || len(list[1].Ports) != 0 {
+		t.Fatalf("dynamic binding reported as fixed: %+v, %v", list, err)
+	}
+	m.scanContainers(ctx)
+	if len(m.opQueue) != 0 || !m.appHasActiveDesiredOwner("watchcow.redis") {
+		t.Fatal("unresolved dynamic port scheduled orphan cleanup")
+	}
+
+	redisInspect = ""
+	if _, err := m.ListAllContainers(ctx); err == nil {
+		t.Fatal("inspect failure silently accepted in live lookup")
+	}
+	m.scanContainers(ctx)
+	if m.inventoryReady.Load() || len(m.opQueue) != 0 {
+		t.Fatal("incomplete scan allowed removals")
+	}
+}
+
+func TestScanContainersDoesNotDriftFromInspectNetworkOrImageDigest(t *testing.T) {
+	summary := container.Summary{
+		ID: "abc123456789abcdef", Names: []string{"/app"}, Image: "sha256:deadbeef", State: "running",
+		Labels: map[string]string{"watchcow.enable": "true", "watchcow.service_port": "8080"},
+	}
+	summary.HostConfig.NetworkMode = "default"
+	cli, err := client.New(client.WithAPIVersion("1.52"), client.WithHTTPClient(&http.Client{
+		Transport: inventoryTransport(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(rec).Encode([]container.Summary{summary}); err != nil {
+				return nil, err
+			}
+			return rec.Result(), nil
+		}),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	initial := &ContainerState{
+		ContainerID: "abc123456789", ContainerName: "app", Image: "nginx:latest", State: "running",
+		NetworkMode: "bridge",
+		Labels:      map[string]string{"watchcow.enable": "true", "watchcow.service_port": "8080"},
+		AppName:     "watchcow.app", Installed: true,
+	}
+	installer := &fakeAppInstaller{installedApps: map[string]bool{"watchcow.app": true}}
+	m := &Monitor{
+		cli: cli, installer: installer, registry: app.NewRegistry(), opQueue: make(chan *AppOperation, 8),
+		labelRevisions:       map[string]string{"watchcow.app": labelRevisionForState(initial)},
+		labelOwners:          map[string]string{"app": "watchcow.app"},
+		confirmRemovalsAfter: time.Now().Add(-time.Second),
+	}
+	m.containers.Store(initial.ContainerID, initial)
+	m.registry.Register(&app.App{AppName: "watchcow.app", Status: app.StatusRunning})
+
+	m.scanContainers(context.Background())
+
+	if len(m.opQueue) != 0 {
+		t.Fatalf("expected no reinstall queued on digest/default-network scan, got %d ops", len(m.opQueue))
+	}
+	v, _ := m.containers.Load(initial.ContainerID)
+	got := v.(*ContainerState)
+	if got.Image != "nginx:latest" || got.NetworkMode != "bridge" {
+		t.Fatalf("scan drifted state: image=%q networkMode=%q", got.Image, got.NetworkMode)
+	}
+}

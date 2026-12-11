@@ -170,6 +170,7 @@ type ContainerState struct {
 	// WebPorts contains only TCP mappings usable by HTTP/HTTPS entries.
 	Ports             map[string]string
 	WebPorts          map[string]string
+	PortsIncomplete   bool // A stopped container had dynamically assigned host ports.
 	LegacyPortOptions map[string][]string
 	Labels            map[string]string
 	NetworkMode       string // e.g. "host", "bridge", "default"
@@ -583,15 +584,20 @@ func (m *Monitor) GetContainerByKey(key string) (containerID string, found bool)
 
 	compatibleID := ""
 	compatibleCount := 0
+	unresolved := false
 	m.containers.Range(func(k, v any) bool {
 		state := v.(*ContainerState)
+		if state.PortsIncomplete && IsUnnamedConfigForImage(key, state.Image) {
+			unresolved = true
+			return false
+		}
 		if MatchesCompatibleContainerKey(key, state.Image, state.Ports, state.LegacyPortOptions) {
 			compatibleID = state.ContainerID
 			compatibleCount++
 		}
 		return true
 	})
-	if compatibleCount == 1 {
+	if compatibleCount == 1 && !unresolved {
 		return compatibleID, true
 	}
 	return
@@ -632,12 +638,22 @@ func (m *Monitor) getStoredConfig(image string, ports map[string]string) *Stored
 }
 
 func (m *Monitor) getStoredConfigForPorts(containerID, image string, ports map[string]string, portOptions map[string][]string) *StoredConfig {
+	return m.lookupStoredConfigForPorts(containerID, image, ports, portOptions, true)
+}
+
+func (m *Monitor) peekStoredConfigForPorts(containerID, image string, ports map[string]string, portOptions map[string][]string) *StoredConfig {
+	return m.lookupStoredConfigForPorts(containerID, image, ports, portOptions, false)
+}
+
+func (m *Monitor) lookupStoredConfigForPorts(containerID, image string, ports map[string]string, portOptions map[string][]string, migrate bool) *StoredConfig {
 	if m.configProvider == nil {
 		return nil
 	}
 	containerName := ""
+	var portsIncomplete bool
 	if value, ok := m.containers.Load(containerID); ok {
-		containerName = value.(*ContainerState).ContainerName
+		state := value.(*ContainerState)
+		containerName, portsIncomplete = state.ContainerName, state.PortsIncomplete
 	}
 	currentKey := makeContainerKeyForName(image, containerName, ports)
 	if config := m.configProvider.GetByKey(currentKey); config != nil {
@@ -646,6 +662,9 @@ func (m *Monitor) getStoredConfigForPorts(containerID, image string, ports map[s
 	if containerName != "" {
 		namedMatches := m.configProvider.GetNamedCandidates(containerName)
 		if len(namedMatches) == 1 {
+			if !migrate {
+				return namedMatches[0].Config
+			}
 			config, err := m.configProvider.MigrateLegacy(namedMatches[0].Key, currentKey)
 			if err != nil {
 				slog.Error("迁移按容器名的配置标识失败", "old_key", namedMatches[0].Key, "new_key", currentKey, "error", err)
@@ -656,6 +675,9 @@ func (m *Monitor) getStoredConfigForPorts(containerID, image string, ports map[s
 		if len(namedMatches) > 1 {
 			return nil
 		}
+	}
+	if portsIncomplete {
+		return nil
 	}
 	matches := m.configProvider.GetCompatibleCandidates(image, ports, portOptions)
 	if len(matches) != 1 {
@@ -668,7 +690,7 @@ func (m *Monitor) getStoredConfigForPorts(containerID, image string, ports map[s
 				return true
 			}
 			state := value.(*ContainerState)
-			if MatchesCompatibleContainerKey(matches[0].Key, state.Image, state.Ports, state.LegacyPortOptions) {
+			if (state.PortsIncomplete && IsUnnamedConfigForImage(matches[0].Key, state.Image)) || MatchesCompatibleContainerKey(matches[0].Key, state.Image, state.Ports, state.LegacyPortOptions) {
 				ambiguous = true
 				return false
 			}
@@ -678,7 +700,7 @@ func (m *Monitor) getStoredConfigForPorts(containerID, image string, ports map[s
 			return nil
 		}
 	}
-	if matches[0].Key != currentKey {
+	if migrate && matches[0].Key != currentKey {
 		config, err := m.configProvider.MigrateLegacy(matches[0].Key, currentKey)
 		if err != nil {
 			slog.Error("迁移旧版配置标识失败", "old_key", matches[0].Key, "new_key", currentKey, "error", err)
@@ -758,24 +780,75 @@ type labelConfigSnapshot struct {
 }
 
 func labelConfigRevision(containerName, image, networkMode string, webPorts, labels map[string]string) string {
+	if webPorts == nil {
+		webPorts = map[string]string{}
+	}
+	return newLabelSnapshot(containerName, image, normalizeNetworkMode(networkMode), webPorts, labels).revision()
+}
+
+func newLabelSnapshot(containerName, image, networkMode string, webPorts, labels map[string]string) labelConfigSnapshot {
 	watchcowLabels := make(map[string]string)
 	for key, value := range labels {
 		if strings.HasPrefix(key, "watchcow.") {
 			watchcowLabels[key] = value
 		}
 	}
-	payload, err := json.Marshal(labelConfigSnapshot{
+	return labelConfigSnapshot{
 		ContainerName: strings.TrimPrefix(containerName, "/"),
 		Image:         image,
 		NetworkMode:   networkMode,
 		WebPorts:      webPorts,
 		Labels:        watchcowLabels,
-	})
+	}
+}
+
+func (s labelConfigSnapshot) revision() string {
+	payload, err := json.Marshal(s)
 	if err != nil {
 		return ""
 	}
 	digest := sha256.Sum256(payload)
 	return hex.EncodeToString(digest[:16])
+}
+
+// Older releases hashed Docker's raw network name and encoded absent ports as
+// either null or {}. Only accept those representations of the same config.
+func (m *Monitor) installedLabelRevisionMatches(appName string, op *AppOperation) bool {
+	m.labelRevisionsMu.Lock()
+	applied := m.labelRevisions[appName]
+	m.labelRevisionsMu.Unlock()
+	if applied == "" || applied == op.LabelRevision {
+		return applied == op.LabelRevision
+	}
+	value, ok := m.containers.Load(op.ContainerID)
+	if !ok {
+		return false
+	}
+	state := value.(*ContainerState)
+	if labelRevisionForState(state) != op.LabelRevision {
+		return false
+	}
+	mode := normalizeNetworkMode(state.NetworkMode)
+	ports := webPortsForState(state)
+	snapshot := newLabelSnapshot(state.ContainerName, state.Image, mode, ports, state.Labels)
+	modes := []string{mode}
+	if mode == "bridge" {
+		modes = append(modes, "default")
+	}
+	variants := []map[string]string{ports}
+	if len(ports) == 0 {
+		variants = []map[string]string{nil, {}}
+	}
+	for _, mode := range modes {
+		snapshot.NetworkMode = mode
+		for _, ports := range variants {
+			snapshot.WebPorts = ports
+			if snapshot.revision() == applied {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func labelRevisionForState(state *ContainerState) string {
@@ -932,7 +1005,7 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 			m.processDashboardReinstall(ctx, op)
 			return
 		}
-		if op.StoredConfig == nil && op.LabelRevision != "" && !m.isLabelRevisionApplied(appName, op.LabelRevision) {
+		if op.StoredConfig == nil && op.LabelRevision != "" && !m.installedLabelRevisionMatches(appName, op) {
 			op.AppName = appName
 			m.processDashboardReinstall(ctx, op)
 			return
@@ -1328,7 +1401,7 @@ func (m *Monitor) reconcileContainerLifecycle() {
 			revision := labelRevisionForState(state)
 			registered := m.registry.Get(appName)
 			if !state.Installed || state.AppName != appName || !m.isLabelRevisionApplied(appName, revision) || registered == nil || registered.Status != app.StatusRunning {
-				storedConfig := m.getStoredConfigForPorts(state.ContainerID, state.Image, state.Ports, state.LegacyPortOptions)
+				storedConfig := m.peekStoredConfigForPorts(state.ContainerID, state.Image, state.Ports, state.LegacyPortOptions)
 				previousAppName := ""
 				if storedConfig != nil {
 					previousAppName = storedConfig.AppName
@@ -1383,7 +1456,19 @@ func (m *Monitor) currentDesiredApps() (map[string]bool, map[string]string) {
 		if shouldInstall(state.Labels) {
 			appName = getAppNameFromLabels(state.Labels, state.ContainerName)
 		} else if m.configProvider != nil {
-			config := m.getStoredConfigForPorts(state.ContainerID, state.Image, state.Ports, state.LegacyPortOptions)
+			config := m.peekStoredConfigForPorts(state.ContainerID, state.Image, state.Ports, state.LegacyPortOptions)
+			if config == nil && state.State != "running" {
+				// Even ambiguous ownership is grounds to defer automatic deletion.
+				candidates := m.configProvider.GetCompatibleCandidates(state.Image, state.Ports, state.LegacyPortOptions)
+				if state.PortsIncomplete {
+					candidates = m.configProvider.GetAllConfigs()
+				}
+				for _, candidate := range candidates {
+					if IsUnnamedConfigForImage(candidate.Key, state.Image) && candidate.Config != nil && !candidate.Config.Deleting {
+						apps[candidate.Config.AppName] = true
+					}
+				}
+			}
 			if config != nil && !config.Deleting {
 				appName = config.AppName
 			}
@@ -1624,7 +1709,7 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 
 		identityPorts, webPorts := extractPortMappings(info.NetworkSettings.Ports)
 		legacyPortOptions := legacyPortOptions(info.NetworkSettings.Ports)
-		networkMode := string(info.HostConfig.NetworkMode)
+		networkMode := normalizeNetworkMode(string(info.HostConfig.NetworkMode))
 
 		// Publish a complete runtime snapshot while preserving install ownership.
 		m.updateContainerState(containerID, func() *ContainerState {
@@ -1641,6 +1726,7 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 			state.LegacyPortOptions = cloneStringSliceMap(legacyPortOptions)
 			state.Labels = maps.Clone(info.Config.Labels)
 			state.NetworkMode = networkMode
+			state.PortsIncomplete = false
 		})
 
 		// Check if should install: either has label config or has stored config
@@ -1845,13 +1931,12 @@ func (m *Monitor) scanContainers(ctx context.Context) {
 
 	listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	listResult, err := m.cli.ContainerList(listCtx, client.ContainerListOptions{All: true})
+	containers, err := m.listContainerStates(listCtx)
 	if err != nil {
 		m.confirmRemovalsAfter = time.Time{}
 		slog.Error("获取容器列表失败", "error", err)
 		return
 	}
-	containers := listResult.Items
 	// A starting daemon can return an empty or partial list while restoring
 	// containers. Discover apps immediately, but give Docker time before
 	// inferring removals at startup, after a failure, or on a new empty list.
@@ -1863,8 +1948,7 @@ func (m *Monitor) scanContainers(ctx context.Context) {
 	m.lastListEmpty = empty
 
 	seenIDs := make(map[string]bool, len(containers))
-	for _, ctr := range containers {
-		state := containerStateFromSummary(ctr)
+	for _, state := range containers {
 		seenIDs[state.ContainerID] = true
 		if value, ok := m.containers.Load(state.ContainerID); ok && value.(*ContainerState).State == "destroyed" {
 			continue
@@ -1873,11 +1957,16 @@ func (m *Monitor) scanContainers(ctx context.Context) {
 			return &ContainerState{ContainerID: state.ContainerID, ContainerName: state.ContainerName}
 		}, func(current *ContainerState) {
 			current.ContainerName = state.ContainerName
-			current.Image = state.Image
+			// ContainerList degrades an untagged image name to its sha256 digest;
+			// preserve the original name we already know for the same container ID.
+			if current.Image == "" || !strings.HasPrefix(state.Image, "sha256:") || strings.HasPrefix(current.Image, "sha256:") {
+				current.Image = state.Image
+			}
 			current.State = state.State
 			current.Ports = maps.Clone(state.Ports)
 			current.WebPorts = maps.Clone(state.WebPorts)
 			current.LegacyPortOptions = cloneStringSliceMap(state.LegacyPortOptions)
+			current.PortsIncomplete = state.PortsIncomplete
 			current.Labels = maps.Clone(state.Labels)
 			current.NetworkMode = state.NetworkMode
 		})
@@ -1897,6 +1986,79 @@ func (m *Monitor) scanContainers(ctx context.Context) {
 	m.pruneRetries()
 	m.reconcileContainerLifecycle()
 	m.reconcileRemovalIntents()
+}
+
+// A stopped container's list row can omit even its fixed published ports.
+func (m *Monitor) listContainerStates(ctx context.Context) ([]*ContainerState, error) {
+	list, err := m.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+	if err != nil {
+		return nil, err
+	}
+	states := make([]*ContainerState, 0, len(list.Items))
+	for _, row := range list.Items {
+		state := containerStateFromSummary(row)
+		if state.State != "running" && len(state.Ports) == 0 {
+			inspect, err := m.cli.ContainerInspect(ctx, row.ID, client.ContainerInspectOptions{})
+			if err != nil {
+				return nil, fmt.Errorf("读取容器 %s 的端口配置失败: %w", state.ContainerName, err)
+			}
+			if err := state.readStoppedBindings(inspect.Container); err != nil {
+				return nil, err
+			}
+		}
+		states = append(states, state)
+	}
+	return states, nil
+}
+
+func (state *ContainerState) readStoppedBindings(info container.InspectResponse) error {
+	if info.HostConfig == nil {
+		return fmt.Errorf("容器 %s 缺少 HostConfig", state.ContainerName)
+	}
+	if info.Config != nil && info.Config.Image != "" {
+		state.Image = info.Config.Image
+	}
+	// Prefer a still-live assignment, otherwise use the configured fixed
+	// binding. A range or an empty HostPort cannot identify the former port.
+	bindings := make(network.PortMap)
+	for port, options := range info.HostConfig.PortBindings {
+		bindings[port] = options
+	}
+	if info.NetworkSettings != nil {
+		for port, live := range info.NetworkSettings.Ports {
+			if len(live) > 0 {
+				bindings[port] = live
+			}
+		}
+	}
+	fixed := make(network.PortMap)
+	for port, options := range bindings {
+		for _, binding := range options {
+			number, err := strconv.ParseUint(binding.HostPort, 10, 16)
+			if err != nil || number == 0 {
+				state.PortsIncomplete = true
+				continue
+			}
+			fixed[port] = append(fixed[port], binding)
+		}
+	}
+	if info.HostConfig.PublishAllPorts && info.Config != nil {
+		for port := range info.Config.ExposedPorts {
+			if len(fixed[port]) == 0 {
+				state.PortsIncomplete = true
+			}
+		}
+	}
+	state.Ports, state.WebPorts = extractPortMappings(fixed)
+	state.LegacyPortOptions = legacyPortOptions(fixed)
+	return nil
+}
+
+// Unnamed keys identify containers solely by image and published ports.
+// If Docker has released a dynamic port, ownership needs a running snapshot.
+func IsUnnamedConfigForImage(key, image string) bool {
+	keyImage, suffix, ok := strings.Cut(key, "|")
+	return ok && keyImage == image && !strings.HasPrefix(suffix, "@")
 }
 
 func containerStateFromSummary(ctr container.Summary) *ContainerState {
@@ -1919,8 +2081,15 @@ func containerStateFromSummary(ctr container.Summary) *ContainerState {
 		WebPorts:          webPorts,
 		LegacyPortOptions: legacyPortOptions(summaryPorts),
 		Labels:            maps.Clone(ctr.Labels),
-		NetworkMode:       ctr.HostConfig.NetworkMode,
+		NetworkMode:       normalizeNetworkMode(ctr.HostConfig.NetworkMode),
 	}
+}
+
+func normalizeNetworkMode(mode string) string {
+	if mode == "default" {
+		return "bridge"
+	}
+	return mode
 }
 
 // Stop stops the monitor
@@ -2005,6 +2174,7 @@ type ContainerInfo struct {
 	State             string
 	Ports             map[string]string   // TCP containerPort -> hostPort
 	IdentityPorts     map[string]string   // Protocol-qualified published ports used for new storage keys
+	PortsIncomplete   bool                // A stopped container had dynamically assigned host ports.
 	LegacyPortOptions map[string][]string // All host bindings accepted when matching old protocol-less keys
 	Labels            map[string]string
 	NetworkMode       string
@@ -2014,16 +2184,15 @@ type ContainerInfo struct {
 func (m *Monitor) ListAllContainers(ctx context.Context) ([]ContainerInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	list, err := m.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+	states, err := m.listContainerStates(ctx)
 	if err != nil {
 		return nil, err
 	}
-	result := make([]ContainerInfo, 0, len(list.Items))
-	for _, row := range list.Items {
-		state := containerStateFromSummary(row)
+	result := make([]ContainerInfo, 0, len(states))
+	for _, state := range states {
 		result = append(result, ContainerInfo{
 			ID: state.ContainerID, Name: state.ContainerName, Image: state.Image, State: state.State,
-			Ports: state.WebPorts, IdentityPorts: state.Ports, LegacyPortOptions: state.LegacyPortOptions,
+			Ports: state.WebPorts, IdentityPorts: state.Ports, PortsIncomplete: state.PortsIncomplete, LegacyPortOptions: state.LegacyPortOptions,
 			Labels: state.Labels, NetworkMode: state.NetworkMode,
 		})
 	}
@@ -2128,7 +2297,7 @@ func (m *Monitor) processDashboardUninstall(op *AppOperation) {
 
 func (m *Monitor) processOrphanUninstall(op *AppOperation) {
 	appName := op.AppName
-	if appName == "" || !m.isPendingUninstall(appName) || m.appHasActiveDesiredOwner(appName) {
+	if !m.inventoryReady.Load() || appName == "" || !m.isPendingUninstall(appName) || m.appHasActiveDesiredOwner(appName) {
 		return
 	}
 	if m.installer != nil && m.installer.IsAppInstalled(appName) {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"watchcow/internal/app"
@@ -34,8 +35,9 @@ func (h *DashboardHandler) ResolveRedirectApp(ctx context.Context, name string) 
 		return nil, err
 	}
 	var match *app.App
-	running, ambiguous := false, false
+	running, ambiguous, unresolved := false, false, false
 	for _, c := range containers {
+		unresolved = unresolved || slices.Contains(c.UnresolvedApps, name)
 		var entries []app.Entry
 		if labelName := docker.LabelAppName(c.Labels, c.Name); labelName != "" {
 			if labelName != name {
@@ -61,6 +63,9 @@ func (h *DashboardHandler) ResolveRedirectApp(ctx context.Context, name string) 
 	}
 	if ambiguous {
 		return nil, errAmbiguousRedirect
+	}
+	if match == nil && unresolved {
+		return nil, errors.New("需在容器启动后确认动态端口归属")
 	}
 	return match, nil
 }

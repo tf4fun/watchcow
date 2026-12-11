@@ -757,6 +757,45 @@ func TestChangedLabelRevisionForcesReinstallAcrossMonitorRestart(t *testing.T) {
 	}
 }
 
+func TestLegacyLabelRevisionsUpgradeWithoutReinstall(t *testing.T) {
+	// Recorded hashes of the pre-normalization JSON payload with no web ports.
+	for _, previous := range []string{
+		"8c7e5b79e7b8f30c1179cb4521e3c5b6", // default, {}
+		"b8f08a60fd7d7649687d2d16eed54272", // default, null
+		"cf2983ee939f97fcaabf328cac007b7b", // bridge, null
+	} {
+		t.Run(previous, func(t *testing.T) {
+			state := &ContainerState{
+				ContainerID: "abc", ContainerName: "web", Image: "nginx:latest", State: "running",
+				NetworkMode: "bridge", Labels: map[string]string{"watchcow.enable": "true"},
+			}
+			installer := &fakeAppInstaller{installed: true}
+			m := &Monitor{
+				registry: app.NewRegistry(), installer: installer, opQueue: make(chan *AppOperation, 1),
+				labelRevisions:     map[string]string{"watchcow.web": previous},
+				labelRevisionsPath: filepath.Join(t.TempDir(), labelRevisionsFilename),
+			}
+			m.containers.Store(state.ContainerID, state)
+			m.reconcileContainerLifecycle()
+			if len(m.opQueue) != 1 {
+				t.Fatal("expected reconciliation of the legacy revision")
+			}
+			m.runOperation(context.Background(), <-m.opQueue)
+			stored, err := loadLabelRevisions(m.labelRevisionsPath)
+			if err != nil || stored["watchcow.web"] != "4db58d3745b4b709de8c21faab85ec14" {
+				t.Fatalf("persisted revision = %v, %v", stored, err)
+			}
+			if len(installer.uninstallCalls) != 0 || installer.installCalls != 0 || len(installer.startCalls) != 1 {
+				t.Fatalf("unexpected package operations: %+v", installer)
+			}
+			m.reconcileContainerLifecycle()
+			if len(m.opQueue) != 0 {
+				t.Fatal("canonical revision scheduled another operation")
+			}
+		})
+	}
+}
+
 func TestMatchingLabelRevisionReusesInstalledPackage(t *testing.T) {
 	labels := map[string]string{"watchcow.enable": "true", "watchcow.service_port": "8080"}
 	state := &ContainerState{
