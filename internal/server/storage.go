@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/gob"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -84,25 +85,42 @@ func (s *DashboardStorage) load() error {
 
 	tmp, tmpErr := readStoredConfigs(tmpPath)
 	if tmpErr == nil {
+		// Serve the recovered data even if promoting it fails; the caller then
+		// keeps the store read-only so nothing overwrites either file.
+		s.configs = tmp
 		if err := s.renameFile(tmpPath, s.filePath); err != nil {
 			return err
 		}
-		s.configs = tmp
 		slog.Info("已从未完成的保存中恢复配置存储", "path", tmpPath)
 		return nil
 	}
 
 	configs, err := readStoredConfigs(s.filePath)
-	if os.IsNotExist(err) && os.IsNotExist(tmpErr) {
-		return nil // First startup.
+	if err == nil {
+		// An unreadable .tmp next to a valid file is a save that never
+		// committed; the next save overwrites it.
+		s.configs = configs
+		return nil
 	}
-	if err != nil {
-		if os.IsNotExist(err) {
-			return tmpErr
-		}
+	if !os.IsNotExist(err) {
 		return err
 	}
-	s.configs = configs
+	if os.IsNotExist(tmpErr) {
+		return nil // First startup.
+	}
+	// Saves replace the main file only by renaming a complete .tmp over it, so
+	// without a main file nothing was ever committed. Set an undecodable .tmp
+	// aside instead of blocking writes forever. Other read errors (such as
+	// permissions) still keep the store read-only.
+	var pathErr *os.PathError
+	if errors.As(tmpErr, &pathErr) {
+		return tmpErr
+	}
+	aside := fmt.Sprintf("%s.corrupt-%s", tmpPath, time.Now().Format("20060102-150405"))
+	if renameErr := s.renameFile(tmpPath, aside); renameErr != nil {
+		return errors.Join(tmpErr, renameErr)
+	}
+	slog.Warn("未提交的配置存储已损坏，已移到旁边并以空配置启动", "path", aside, "error", tmpErr)
 	return nil
 }
 

@@ -266,6 +266,9 @@ func TestScanContainersPreservesStoppedContainerPortsAndSkipsMigration(t *testin
 
 	// Docker can release a dynamically assigned port on stop. Never invent a
 	// host port or infer that the legacy app may be removed from this row.
+	// Bindings are fixed per container, so model a recreated container by
+	// dropping what was cached for the old one.
+	m.details = nil
 	redisInspect = `{"HostConfig":{"PortBindings":{"6379/tcp":[{"HostPort":"0"}]}}}`
 	list, err = m.ListAllContainers(ctx)
 	if err != nil || !list[1].PortsIncomplete || len(list[1].Ports) != 0 {
@@ -276,6 +279,7 @@ func TestScanContainersPreservesStoppedContainerPortsAndSkipsMigration(t *testin
 		t.Fatal("unresolved dynamic port scheduled orphan cleanup")
 	}
 
+	m.details = nil
 	redisInspect = ""
 	if _, err := m.ListAllContainers(ctx); err == nil {
 		t.Fatal("inspect failure silently accepted in live lookup")
@@ -292,10 +296,17 @@ func TestScanContainersDoesNotDriftFromInspectNetworkOrImageDigest(t *testing.T)
 		Labels: map[string]string{"watchcow.enable": "true", "watchcow.service_port": "8080"},
 	}
 	summary.HostConfig.NetworkMode = "default"
+	inspects := 0
 	cli, err := client.New(client.WithAPIVersion("1.52"), client.WithHTTPClient(&http.Client{
 		Transport: inventoryTransport(func(req *http.Request) (*http.Response, error) {
 			rec := httptest.NewRecorder()
 			rec.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(req.URL.Path, "/abc123456789abcdef/json") {
+				inspects++
+				rec.WriteString(`{"Config":{"Image":"nginx:latest"},"HostConfig":{"NetworkMode":"default"},` +
+					`"NetworkSettings":{"Ports":{"80/tcp":[{"HostPort":"8080"}]}}}`)
+				return rec.Result(), nil
+			}
 			if err := json.NewEncoder(rec).Encode([]container.Summary{summary}); err != nil {
 				return nil, err
 			}
@@ -332,5 +343,94 @@ func TestScanContainersDoesNotDriftFromInspectNetworkOrImageDigest(t *testing.T)
 	got := v.(*ContainerState)
 	if got.Image != "nginx:latest" || got.NetworkMode != "bridge" {
 		t.Fatalf("scan drifted state: image=%q networkMode=%q", got.Image, got.NetworkMode)
+	}
+	if !m.inventoryReady.Load() {
+		t.Fatal("scan did not complete")
+	}
+
+	// The dashboard must derive the same identity as the worker, and the
+	// configured image name is read from Docker only once per container.
+	list, err := m.ListAllContainers(context.Background())
+	if err != nil || len(list) != 1 || list[0].Image != "nginx:latest" {
+		t.Fatalf("dashboard image differs from worker: %+v, %v", list, err)
+	}
+	if inspects != 1 {
+		t.Fatalf("configured image inspected %d times, want 1", inspects)
+	}
+}
+
+func TestListContainerStatesSkipsRemovedContainersAndCachesBindings(t *testing.T) {
+	rows := []container.Summary{
+		{ID: "gone123456789abcd", Names: []string{"/gone"}, Image: "redis:alpine", State: "exited"},
+		{ID: "keep123456789abcd", Names: []string{"/keep"}, Image: "nginx:alpine", State: "exited"},
+	}
+	inspects := map[string]int{}
+	cli, err := client.New(client.WithAPIVersion("1.52"), client.WithHTTPClient(&http.Client{
+		Transport: inventoryTransport(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(req.URL.Path, "/gone123456789abcd/json"):
+				inspects["gone"]++
+				rec.WriteHeader(http.StatusNotFound)
+				rec.WriteString(`{"message":"No such container: gone123456789abcd"}`)
+			case strings.HasSuffix(req.URL.Path, "/keep123456789abcd/json"):
+				inspects["keep"]++
+				rec.WriteString(`{"Config":{"Image":"nginx:alpine"},"HostConfig":{"PortBindings":{"80/tcp":[{"HostPort":"8080"}]}}}`)
+			default:
+				if err := json.NewEncoder(rec).Encode(rows); err != nil {
+					return nil, err
+				}
+			}
+			return rec.Result(), nil
+		}),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	m := &Monitor{
+		cli: cli, registry: app.NewRegistry(), opQueue: make(chan *AppOperation, 8),
+		confirmRemovalsAfter: time.Now().Add(-time.Second),
+	}
+	m.containers.Store("gone12345678", &ContainerState{ContainerID: "gone12345678", ContainerName: "gone", State: "exited"})
+	ctx := context.Background()
+
+	// A container removed between ContainerList and ContainerInspect is simply
+	// gone; it must not fail the dashboard or block the scan.
+	list, err := m.ListAllContainers(ctx)
+	if err != nil || len(list) != 1 || list[0].Name != "keep" || list[0].IdentityPorts["80/tcp"] != "8080" {
+		t.Fatalf("removed container broke the snapshot: %+v, %v", list, err)
+	}
+	m.scanContainers(ctx)
+	if !m.inventoryReady.Load() {
+		t.Fatal("removed container aborted the scan")
+	}
+	if v, _ := m.containers.Load("gone12345678"); v.(*ContainerState).State != "destroyed" {
+		t.Fatalf("removed container still tracked as %q", v.(*ContainerState).State)
+	}
+
+	// Polling must not inspect unchanged stopped containers again.
+	for range 3 {
+		if _, err := m.ListAllContainers(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if inspects["keep"] != 1 {
+		t.Fatalf("stopped container inspected %d times, want 1", inspects["keep"])
+	}
+
+	// A state change re-reads the bindings; leaving the list drops the cache.
+	rows[1].State = "created"
+	if _, err := m.ListAllContainers(ctx); err != nil || inspects["keep"] != 2 {
+		t.Fatalf("state change did not refresh bindings: inspects=%d err=%v", inspects["keep"], err)
+	}
+	rows = rows[:1]
+	if _, err := m.ListAllContainers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.details) != 0 {
+		t.Fatalf("details kept for removed containers: %v", m.details)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"watchcow/internal/app"
+	"watchcow/internal/docker"
 )
 
 // createTestLookup supplies the apps used in HTTP rendering tests.
@@ -533,9 +534,50 @@ func TestStoppedContainerLegacyRedirect(t *testing.T) {
 	resolve(200)
 	c.PortsIncomplete = true
 	c.IdentityPorts, c.Ports, c.LegacyPortOptions = map[string]string{}, nil, nil
-	resolve(503)
+	resolve(409)
 	containers, err := h.listContainers(context.Background())
 	if err != nil || !containers[0].LegacyConfigConflict || containers[0].HasStoredConfig {
 		t.Fatalf("unresolved configuration not protected: %+v, %v", containers, err)
+	}
+}
+
+func TestUnresolvedAppsSkipLiveAndDeletingConfigs(t *testing.T) {
+	h, storage, _ := setupTestHandler(t)
+	lister := h.lister.(*mockContainerLister)
+	lister.containers = append(lister.containers, docker.ContainerInfo{
+		ID: "old123", Name: "old", Image: "nginx:alpine", State: "exited",
+		IdentityPorts: map[string]string{}, PortsIncomplete: true, Labels: map[string]string{},
+	})
+	for _, cfg := range []*StoredConfig{
+		// Exact identity of the running nginx container: never the stopped one's.
+		{Key: "nginx:alpine|80:8080", AppName: "watchcow.nginx", Entries: []StoredEntry{{Redirect: "https://live.example"}}},
+		{Key: "nginx:alpine|80:9090", AppName: "watchcow.legacy", Entries: []StoredEntry{{Redirect: "https://legacy.example"}}},
+		{Key: "nginx:alpine|80:7070", AppName: "watchcow.gone", Deleting: true},
+	} {
+		if err := storage.Set(cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	containers, err := h.listContainers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range containers {
+		if c.Name == "old" && (len(c.UnresolvedApps) != 1 || c.UnresolvedApps[0] != "watchcow.legacy" || !c.LegacyConfigConflict) {
+			t.Fatalf("unexpected unresolved apps for stopped container: %+v", c)
+		}
+	}
+
+	router := NewRouter(NewRedirectHandler(h.ResolveRedirectApp), h)
+	for path, want := range map[string]int{
+		"/redirect/watchcow.nginx/_":  http.StatusOK,
+		"/redirect/watchcow.legacy/_": http.StatusConflict,
+	} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != want {
+			t.Fatalf("%s returned %d, want %d: %s", path, w.Code, want, w.Body)
+		}
 	}
 }

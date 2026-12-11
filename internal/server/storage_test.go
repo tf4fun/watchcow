@@ -299,6 +299,30 @@ func TestDashboardStorage_Persistence(t *testing.T) {
 	}
 }
 
+func TestDashboardStorageSetsAsideUncommittedCorruptTmp(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TRIM_PKGETC", dir)
+	tmpPath := filepath.Join(dir, "dashboard.gob.tmp")
+	// The very first save was interrupted: only a truncated .tmp exists.
+	if err := os.WriteFile(tmpPath, []byte("truncated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewDashboardStorage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set(&StoredConfig{Key: "nginx|@web", AppName: "watchcow.web"}); err != nil {
+		t.Fatalf("uncommitted corrupt tmp blocked writes: %v", err)
+	}
+	aside, err := filepath.Glob(tmpPath + ".corrupt-*")
+	if err != nil || len(aside) != 1 {
+		t.Fatalf("corrupt tmp was not kept aside: %v, %v", aside, err)
+	}
+	if data, err := os.ReadFile(aside[0]); err != nil || string(data) != "truncated" {
+		t.Fatalf("set-aside file changed: %q, %v", data, err)
+	}
+}
+
 func TestDashboardStorageRestoredFileAllowsWritesOnRestart(t *testing.T) {
 	t.Setenv("TRIM_PKGETC", t.TempDir())
 	s, err := NewDashboardStorage()

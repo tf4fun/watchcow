@@ -25,7 +25,10 @@ func NewRedirectHandler(lookup func(context.Context, string) (*app.App, error)) 
 	return &RedirectHandler{lookup: lookup}
 }
 
-var errAmbiguousRedirect = errors.New("多个容器使用同一个应用名，无法确定跳转目标")
+var (
+	errAmbiguousRedirect  = errors.New("多个容器使用同一个应用名，无法确定跳转目标")
+	errUnresolvedRedirect = errors.New("该应用的旧配置依赖 Docker 动态分配的端口，请先启动容器")
+)
 
 // ResolveRedirectApp uses the same live container identities and persisted
 // dashboard configuration as the list view, independently of the worker.
@@ -65,7 +68,7 @@ func (h *DashboardHandler) ResolveRedirectApp(ctx context.Context, name string) 
 		return nil, errAmbiguousRedirect
 	}
 	if match == nil && unresolved {
-		return nil, errors.New("需在容器启动后确认动态端口归属")
+		return nil, errUnresolvedRedirect
 	}
 	return match, nil
 }
@@ -166,7 +169,7 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	appInstance, err := h.lookup(r.Context(), appName)
-	if errors.Is(err, errAmbiguousRedirect) {
+	if errors.Is(err, errAmbiguousRedirect) || errors.Is(err, errUnresolvedRedirect) {
 		h.outputError(w, http.StatusConflict, err.Error())
 		return
 	}

@@ -15,9 +15,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -54,6 +56,9 @@ type DashboardHandler struct {
 	tmpl    *template.Template
 	events  *eventlog.Store // backs the run log page
 	logger  *slog.Logger    // records dashboard operations into events
+
+	// The list polls every few seconds; log an outage once, not every poll.
+	listFailing atomic.Bool
 }
 
 // DashboardOption configures a DashboardHandler.
@@ -156,6 +161,7 @@ func (h *DashboardHandler) listContainers(ctx context.Context) ([]ContainerInfo,
 	namedCandidates := make([][]ContainerKey, len(containers))
 	legacyClaims := make(map[ContainerKey]int)
 	exactKeys := make(map[ContainerKey]bool)
+	unresolvedKeys := make([][]ContainerKey, len(containers))
 	for i, c := range containers {
 		hasCanonicalIdentity := c.IdentityPorts != nil
 		identityPorts := c.IdentityPorts
@@ -186,18 +192,30 @@ func (h *DashboardHandler) listContainers(ctx context.Context) ([]ContainerInfo,
 			legacyCandidates[i] = nil
 			if len(namedCandidates[i]) == 0 && !hasLabelConfig {
 				for key, config := range storage.configs {
-					if docker.IsUnnamedConfigForImage(string(key), c.Image) {
-						legacyClaims[key]++
-						info.UnresolvedApps = append(info.UnresolvedApps, config.AppName)
+					if !config.Deleting && docker.IsUnnamedConfigForImage(string(key), c.Image) {
+						unresolvedKeys[i] = append(unresolvedKeys[i], key)
 					}
 				}
-				info.LegacyConfigConflict = len(info.UnresolvedApps) > 0
 			}
 		}
 		if storage.Has(key) {
 			exactKeys[key] = true
 		}
 		result = append(result, info)
+	}
+	// A stopped container whose dynamic ports were released may own any
+	// unnamed config for its image, except one that is the exact identity of
+	// another live container.
+	for i, keys := range unresolvedKeys {
+		slices.Sort(keys)
+		for _, key := range keys {
+			if exactKeys[key] {
+				continue
+			}
+			legacyClaims[key]++
+			result[i].UnresolvedApps = append(result[i].UnresolvedApps, storage.configs[key].AppName)
+		}
+		result[i].LegacyConfigConflict = len(result[i].UnresolvedApps) > 0
 	}
 	for i, candidates := range legacyCandidates {
 		filtered := candidates[:0]
@@ -347,7 +365,13 @@ func (h *DashboardHandler) handleContainerList(w http.ResponseWriter, r *http.Re
 
 	containers, err := h.listContainers(ctx)
 	if err != nil {
-		slog.Error("获取容器列表失败", "error", err)
+		if h.listFailing.Swap(true) {
+			slog.Debug("获取容器列表仍然失败", "error", err)
+		} else {
+			slog.Error("获取容器列表失败", "error", err)
+		}
+	} else if h.listFailing.Swap(false) {
+		slog.Info("容器列表已恢复读取")
 	}
 	data := containerListData{Containers: containers, Unavailable: err != nil}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

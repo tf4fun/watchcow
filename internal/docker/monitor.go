@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/events"
 	"github.com/moby/moby/api/types/network"
@@ -123,6 +124,11 @@ type Monitor struct {
 	inventoryScanMu      sync.Mutex
 	confirmRemovalsAfter time.Time // protected by inventoryScanMu
 	lastListEmpty        bool
+
+	// Inspect results that cannot change for a container, shared by the
+	// periodic scan and every dashboard/redirect request.
+	detailsMu sync.Mutex
+	details   map[string]containerDetails // full container ID -> details
 
 	// Writes Docker events to the run log
 	eventLogger dockerEventLogger
@@ -1927,12 +1933,12 @@ func shouldInstall(labels map[string]string) bool {
 func (m *Monitor) scanContainers(ctx context.Context) {
 	m.inventoryScanMu.Lock()
 	defer m.inventoryScanMu.Unlock()
-	m.inventoryReady.Store(false)
 
 	listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	containers, err := m.listContainerStates(listCtx)
 	if err != nil {
+		m.inventoryReady.Store(false)
 		m.confirmRemovalsAfter = time.Time{}
 		slog.Error("获取容器列表失败", "error", err)
 		return
@@ -1940,8 +1946,11 @@ func (m *Monitor) scanContainers(ctx context.Context) {
 	// A starting daemon can return an empty or partial list while restoring
 	// containers. Discover apps immediately, but give Docker time before
 	// inferring removals at startup, after a failure, or on a new empty list.
+	// Readiness stays set across routine scans so queued cleanup is not
+	// dropped merely because the next scan is in progress.
 	empty := len(containers) == 0
 	if m.confirmRemovalsAfter.IsZero() || (empty && !m.lastListEmpty) {
+		m.inventoryReady.Store(false)
 		m.confirmRemovalsAfter = time.Now().Add(time.Minute)
 		slog.Info("正在重新确认 Docker 容器列表，暂缓清理缺失的应用", "count", len(containers))
 	}
@@ -1957,11 +1966,7 @@ func (m *Monitor) scanContainers(ctx context.Context) {
 			return &ContainerState{ContainerID: state.ContainerID, ContainerName: state.ContainerName}
 		}, func(current *ContainerState) {
 			current.ContainerName = state.ContainerName
-			// ContainerList degrades an untagged image name to its sha256 digest;
-			// preserve the original name we already know for the same container ID.
-			if current.Image == "" || !strings.HasPrefix(state.Image, "sha256:") || strings.HasPrefix(current.Image, "sha256:") {
-				current.Image = state.Image
-			}
+			current.Image = state.Image
 			current.State = state.State
 			current.Ports = maps.Clone(state.Ports)
 			current.WebPorts = maps.Clone(state.WebPorts)
@@ -1988,35 +1993,115 @@ func (m *Monitor) scanContainers(ctx context.Context) {
 	m.reconcileRemovalIntents()
 }
 
-// A stopped container's list row can omit even its fixed published ports.
+// listContainerStates reads one Docker snapshot. List rows are completed from
+// inspect data where they are known to be lossy:
+//   - a stopped container's row omits even its fixed published ports;
+//   - a row reports an image whose tag has since moved as its sha256 ID,
+//     while events and generated packages use the configured Config.Image.
+//
+// Both facts are fixed when the container is created, so they are cached per
+// container and each snapshot normally costs a single ContainerList call.
 func (m *Monitor) listContainerStates(ctx context.Context) ([]*ContainerState, error) {
 	list, err := m.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
 	if err != nil {
 		return nil, err
 	}
+	present := make(map[string]bool, len(list.Items))
 	states := make([]*ContainerState, 0, len(list.Items))
 	for _, row := range list.Items {
+		present[row.ID] = true
 		state := containerStateFromSummary(row)
-		if state.State != "running" && len(state.Ports) == 0 {
-			inspect, err := m.cli.ContainerInspect(ctx, row.ID, client.ContainerInspectOptions{})
-			if err != nil {
-				return nil, fmt.Errorf("读取容器 %s 的端口配置失败: %w", state.ContainerName, err)
+		needBindings := state.State != "running" && len(state.Ports) == 0
+		if needBindings || strings.HasPrefix(state.Image, "sha256:") {
+			details, err := m.containerDetails(ctx, row.ID, state.State, needBindings)
+			if cerrdefs.IsNotFound(err) {
+				// Removed between list and inspect. Treat it like any container
+				// absent from the list; its destroy event is handled separately.
+				continue
 			}
-			if err := state.readStoppedBindings(inspect.Container); err != nil {
-				return nil, err
+			if err != nil {
+				// Without the real image or bindings, ownership of unnamed
+				// configs cannot be decided safely, so fail the whole snapshot.
+				return nil, fmt.Errorf("读取容器 %s 的配置失败: %w", state.ContainerName, err)
+			}
+			if details.image != "" {
+				state.Image = details.image
+			}
+			if needBindings {
+				state.PortsIncomplete = details.incomplete
+				state.Ports, state.WebPorts = extractPortMappings(details.bindings)
+				state.LegacyPortOptions = legacyPortOptions(details.bindings)
 			}
 		}
 		states = append(states, state)
 	}
+	m.pruneContainerDetails(present)
 	return states, nil
 }
 
-func (state *ContainerState) readStoppedBindings(info container.InspectResponse) error {
-	if info.HostConfig == nil {
-		return fmt.Errorf("容器 %s 缺少 HostConfig", state.ContainerName)
+// containerDetails holds inspect data that does not change while a container
+// stays in the same list state.
+type containerDetails struct {
+	image string // Config.Image, fixed at creation
+
+	// Bindings are cached only when they came solely from the creation-time
+	// HostConfig; a live assignment can change on the next start.
+	hasBindings   bool
+	bindingsState string
+	bindings      network.PortMap // usable fixed host bindings
+	incomplete    bool            // some binding was dynamic and is unknown now
+}
+
+func (m *Monitor) containerDetails(ctx context.Context, id, listState string, needBindings bool) (containerDetails, error) {
+	m.detailsMu.Lock()
+	cached, ok := m.details[id]
+	m.detailsMu.Unlock()
+	if ok && (!needBindings || (cached.hasBindings && cached.bindingsState == listState)) {
+		return cached, nil
 	}
-	if info.Config != nil && info.Config.Image != "" {
-		state.Image = info.Config.Image
+
+	inspect, err := m.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil {
+		return containerDetails{}, err
+	}
+	details, live, err := detailsFromInspect(inspect.Container)
+	if err != nil {
+		return containerDetails{}, err
+	}
+	details.bindingsState = listState
+	result := details
+	if live {
+		details.hasBindings, details.bindings, details.incomplete = false, nil, false
+	}
+
+	m.detailsMu.Lock()
+	if m.details == nil {
+		m.details = make(map[string]containerDetails)
+	}
+	m.details[id] = details
+	m.detailsMu.Unlock()
+	return result, nil
+}
+
+// pruneContainerDetails drops cached details for containers no longer listed.
+func (m *Monitor) pruneContainerDetails(present map[string]bool) {
+	m.detailsMu.Lock()
+	defer m.detailsMu.Unlock()
+	for id := range m.details {
+		if !present[id] {
+			delete(m.details, id)
+		}
+	}
+}
+
+// detailsFromInspect reports whether the bindings used a live assignment.
+func detailsFromInspect(info container.InspectResponse) (containerDetails, bool, error) {
+	var details containerDetails
+	if info.HostConfig == nil {
+		return details, false, errors.New("缺少 HostConfig")
+	}
+	if info.Config != nil {
+		details.image = info.Config.Image
 	}
 	// Prefer a still-live assignment, otherwise use the configured fixed
 	// binding. A range or an empty HostPort cannot identify the former port.
@@ -2024,10 +2109,12 @@ func (state *ContainerState) readStoppedBindings(info container.InspectResponse)
 	for port, options := range info.HostConfig.PortBindings {
 		bindings[port] = options
 	}
+	live := false
 	if info.NetworkSettings != nil {
-		for port, live := range info.NetworkSettings.Ports {
-			if len(live) > 0 {
-				bindings[port] = live
+		for port, assigned := range info.NetworkSettings.Ports {
+			if len(assigned) > 0 {
+				bindings[port] = assigned
+				live = true
 			}
 		}
 	}
@@ -2036,7 +2123,7 @@ func (state *ContainerState) readStoppedBindings(info container.InspectResponse)
 		for _, binding := range options {
 			number, err := strconv.ParseUint(binding.HostPort, 10, 16)
 			if err != nil || number == 0 {
-				state.PortsIncomplete = true
+				details.incomplete = true
 				continue
 			}
 			fixed[port] = append(fixed[port], binding)
@@ -2045,13 +2132,13 @@ func (state *ContainerState) readStoppedBindings(info container.InspectResponse)
 	if info.HostConfig.PublishAllPorts && info.Config != nil {
 		for port := range info.Config.ExposedPorts {
 			if len(fixed[port]) == 0 {
-				state.PortsIncomplete = true
+				details.incomplete = true
 			}
 		}
 	}
-	state.Ports, state.WebPorts = extractPortMappings(fixed)
-	state.LegacyPortOptions = legacyPortOptions(fixed)
-	return nil
+	details.hasBindings = true
+	details.bindings = fixed
+	return details, live, nil
 }
 
 // Unnamed keys identify containers solely by image and published ports.
