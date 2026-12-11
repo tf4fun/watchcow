@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"watchcow/internal/app"
 )
 
 // ContainerKey uniquely identifies a container by its image and port mappings.
@@ -99,20 +101,35 @@ type StoredEntry struct {
 
 // StoredConfig represents a saved container configuration.
 type StoredConfig struct {
-	Key         ContainerKey  // Unique container identifier
-	AppName     string        // Unique app identifier
-	DisplayName string        // Human-readable name
-	Description string        // App description
-	Version     string        // App version
-	Maintainer  string        // Maintainer name
-	Entries     []StoredEntry // UI entries
-	IconBase64  string        // Base64-encoded PNG icon
-	Revision    string        // Content revision used to acknowledge the applied package
-	Pending     bool          // Desired config has not yet been successfully installed
-	Deleting    bool          // Config remains until the fnOS package is actually removed
-	LastError   string        // Last asynchronous apply/delete failure
-	CreatedAt   time.Time     // When config was created
-	UpdatedAt   time.Time     // When config was last updated
+	Key            ContainerKey  // Unique container identifier
+	AppName        string        // Unique app identifier
+	DisplayName    string        // Human-readable name
+	Description    string        // App description
+	Version        string        // App version
+	Maintainer     string        // Maintainer name
+	Entries        []StoredEntry // UI entries
+	PreviousRoutes []app.Entry   // Last applied routes while an edit or removal is pending
+	IconBase64     string        // Base64-encoded PNG icon
+	Revision       string        // Content revision used to acknowledge the applied package
+	Pending        bool          // Desired config has not yet been successfully installed
+	Deleting       bool          // Config remains until the fnOS package is actually removed
+	LastError      string        // Last asynchronous apply/delete failure
+	CreatedAt      time.Time     // When config was created
+	UpdatedAt      time.Time     // When config was last updated
+}
+
+// redirectEntries returns only routing fields from an applied configuration.
+// Older clean records already contain everything needed in Entries.
+func (cfg *StoredConfig) redirectEntries() []app.Entry {
+	if cfg.Pending || cfg.Deleting || cfg.LastError != "" {
+		return cfg.PreviousRoutes
+	}
+	entries := make([]app.Entry, 0, len(cfg.Entries))
+	for _, e := range cfg.Entries {
+		entries = append(entries, app.Entry{Name: e.Name, Protocol: e.Protocol, Port: e.Port,
+			Redirect: e.Redirect, ForceExternal: e.ForceExternal})
+	}
+	return entries
 }
 
 // ContainerInfo represents runtime container information.

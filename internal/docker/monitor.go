@@ -113,13 +113,16 @@ type AppOperation struct {
 
 // Monitor watches Docker containers and manages fnOS app installation
 type Monitor struct {
-	cli             *client.Client
-	generator       *fpkgen.Generator
-	installer       appInstaller
-	configProvider  ConfigProvider
-	stopCh          chan struct{}
-	stopOnce        sync.Once
-	inventoryScanMu sync.Mutex
+	cli            *client.Client
+	generator      *fpkgen.Generator
+	installer      appInstaller
+	configProvider ConfigProvider
+	stopCh         chan struct{}
+	stopOnce       sync.Once
+
+	inventoryScanMu      sync.Mutex
+	confirmRemovalsAfter time.Time // protected by inventoryScanMu
+	lastListEmpty        bool
 
 	// Writes Docker events to the run log
 	eventLogger dockerEventLogger
@@ -127,7 +130,7 @@ type Monitor struct {
 	// Track all container states
 	containers sync.Map // map[containerID]*ContainerState
 
-	// App registry for runtime app info lookup
+	// Package status for the lifecycle worker. HTTP reads Docker and dashboard storage.
 	registry *app.Registry
 
 	// Operation queue for serializing all state changes and appcenter-cli calls
@@ -138,7 +141,7 @@ type Monitor struct {
 	labelOwners        map[string]string // containerName -> last successfully installed label app
 	pendingUninstalls  map[string]bool   // appName -> durable orphan cleanup intent
 	labelRevisionsPath string
-	inventoryReady     atomic.Bool // true after Docker returned one authoritative container list
+	inventoryReady     atomic.Bool // the latest inventory may be used to infer removals
 
 	// Consecutive failures and queued work, for the periodic check's backoff
 	retries retryTracker
@@ -522,8 +525,9 @@ func (m *Monitor) TriggerInstall(containerID string, storedConfig *StoredConfig)
 	// Get container state
 	v, ok := m.containers.Load(containerID)
 	if !ok {
-		slog.Debug("未找到容器，无法触发安装", "id", containerID)
-		m.recordDashboardFailure(storedConfig, fmt.Errorf("未找到容器"))
+		// The dashboard can see Docker before the first background scan.
+		// The saved pending revision will be picked up by reconciliation.
+		slog.Debug("等待后台扫描处理已保存的配置", "id", containerID)
 		return
 	}
 	state := v.(*ContainerState)
@@ -942,14 +946,12 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 			state.AppName = appName
 			state.Installed = true
 		})
-		// Register app in registry
+		m.registry.Register(&app.App{AppName: appName, Status: app.StatusInstalled})
 		if op.StoredConfig != nil {
-			m.registerAppFromStoredConfig(op.StoredConfig, op.ContainerID, op.ContainerName)
 			if err := m.clearLabelRevision(appName); err != nil {
 				slog.Error("转由面板配置接管后清除标签版本记录失败", "app", appName, "error", err)
 			}
 		} else {
-			m.registerAppFromLabels(appName, op.ContainerID, op.ContainerName, op.Labels)
 			if op.LabelRevision != "" {
 				if err := m.markLabelRevisionAppliedForContainer(appName, op.LabelRevision, op.ContainerName); err != nil {
 					slog.Error("保存标签应用归属失败", "app", appName, "error", err)
@@ -957,7 +959,6 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 			}
 		}
 		if m.installer != nil {
-			m.registry.UpdateStatus(appName, app.StatusInstalled)
 			if err := m.installer.StartApp(appName); err != nil {
 				m.operationFailed(startRetryKey(op.ContainerID), slog.LevelError, "启动 fnOS 应用失败", err, "app", appName)
 				m.registry.UpdateStatus(appName, app.StatusStopped)
@@ -1029,8 +1030,7 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 				state.Installed = true
 				state.AppName = config.AppName
 			})
-			// Register app in registry
-			m.registerAppFromConfig(config, op.ContainerID, op.ContainerName)
+			m.registry.Register(&app.App{AppName: config.AppName, Status: app.StatusRunning})
 			if op.StoredConfig != nil {
 				if m.configProvider != nil {
 					if err := m.configProvider.MarkApplied(op.StoredConfig.Key, op.StoredConfig.Revision); err != nil {
@@ -1203,20 +1203,6 @@ func appConfigFromStored(storedCfg *StoredConfig, containerID, containerName, im
 		populateLegacyEntryFields(config)
 	}
 	return config
-}
-
-// registerAppFromStoredConfig creates and registers an App instance from stored config.
-func (m *Monitor) registerAppFromStoredConfig(storedCfg *StoredConfig, containerID, containerName string) {
-	image := ""
-	if value, ok := m.containers.Load(containerID); ok {
-		image = value.(*ContainerState).Image
-	}
-	config := appConfigFromStored(storedCfg, containerID, containerName, image)
-	appInstance := cloneAppConfig(config)
-	appInstance.Status = app.StatusRunning
-
-	m.registry.Register(&appInstance)
-	slog.Debug("已按面板配置注册应用", "app", storedCfg.AppName, "entries", len(appInstance.Entries))
 }
 
 func appEntryFromStored(entry StoredEntry, defaultIcon string) app.Entry {
@@ -1473,14 +1459,7 @@ func (m *Monitor) runReconciler(ctx context.Context) {
 		case <-m.stopCh:
 			return
 		case <-ticker.C:
-			if !m.inventoryReady.Load() {
-				m.scanContainers(ctx)
-			}
-			// Everything below compares in-memory state; when it all agrees
-			// nothing is queued, logged or written.
-			m.pruneRetries()
-			m.reconcileContainerLifecycle()
-			m.reconcileRemovalIntents()
+			m.scanContainers(ctx)
 		}
 	}
 }
@@ -1570,9 +1549,7 @@ func (m *Monitor) listenToDockerEvents(ctx context.Context) {
 	// The subscription is active before this catch-up scan, so events that race
 	// with the scan remain queued and are applied afterward. This closes gaps
 	// between the initial scan and subscription, and after reconnects.
-	if m.scanContainers(ctx) {
-		m.reconcileRemovalIntents()
-	}
+	m.scanContainers(ctx)
 
 	for {
 		select {
@@ -1858,24 +1835,32 @@ func shouldInstall(labels map[string]string) bool {
 	return installMode == "fnos" || installMode == "true" || installMode == ""
 }
 
-// scanContainers scans all containers and populates the state map
-func (m *Monitor) scanContainers(ctx context.Context) bool {
+// scanContainers refreshes the inventory even when Docker delivers no events.
+// Reconcile only after every row is visible, so ownership and legacy config
+// lookup see the whole snapshot.
+func (m *Monitor) scanContainers(ctx context.Context) {
 	m.inventoryScanMu.Lock()
 	defer m.inventoryScanMu.Unlock()
 	m.inventoryReady.Store(false)
 
-	previousIDs := make(map[string]bool)
-	m.containers.Range(func(key, _ any) bool {
-		previousIDs[key.(string)] = true
-		return true
-	})
-	listResult, err := m.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+	listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	listResult, err := m.cli.ContainerList(listCtx, client.ContainerListOptions{All: true})
 	if err != nil {
+		m.confirmRemovalsAfter = time.Time{}
 		slog.Error("获取容器列表失败", "error", err)
-		return false
+		return
 	}
 	containers := listResult.Items
-	slog.Info("正在扫描现有容器...", "count", len(containers))
+	// A starting daemon can return an empty or partial list while restoring
+	// containers. Discover apps immediately, but give Docker time before
+	// inferring removals at startup, after a failure, or on a new empty list.
+	empty := len(containers) == 0
+	if m.confirmRemovalsAfter.IsZero() || (empty && !m.lastListEmpty) {
+		m.confirmRemovalsAfter = time.Now().Add(time.Minute)
+		slog.Info("正在重新确认 Docker 容器列表，暂缓清理缺失的应用", "count", len(containers))
+	}
+	m.lastListEmpty = empty
 
 	seenIDs := make(map[string]bool, len(containers))
 	for _, ctr := range containers {
@@ -1897,57 +1882,21 @@ func (m *Monitor) scanContainers(ctx context.Context) bool {
 			current.NetworkMode = state.NetworkMode
 		})
 	}
-	for containerID := range previousIDs {
-		if seenIDs[containerID] {
-			continue
-		}
-		m.updateContainerState(containerID, nil, func(state *ContainerState) {
-			state.State = "destroyed"
-		})
-		m.queueOperation(&AppOperation{Type: "destroy", ContainerID: containerID})
-	}
-
-	// Resolve legacy configs only after every current container is visible, so
-	// one protocol-less key cannot be claimed by two compatible containers.
-	for _, ctr := range containers {
-		// Only process running containers
-		if ctr.State != "running" {
-			continue
-		}
-		summaryState := containerStateFromSummary(ctr)
-		containerID := summaryState.ContainerID
-		containerName := summaryState.ContainerName
-		value, ok := m.containers.Load(containerID)
-		if !ok {
-			continue
-		}
-		state := value.(*ContainerState)
-
-		// Check if should install: either has label config or has stored config
-		hasLabelConfig := shouldInstall(ctr.Labels)
-		storedConfig := m.getStoredConfigForPorts(containerID, ctr.Image, state.Ports, state.LegacyPortOptions)
-
-		if hasLabelConfig {
-			slog.Info("发现标签配置的容器", "container", containerName)
-			previousAppName := ""
-			if storedConfig != nil {
-				previousAppName = storedConfig.AppName
+	if !time.Now().Before(m.confirmRemovalsAfter) {
+		m.containers.Range(func(key, _ any) bool {
+			containerID := key.(string)
+			if !seenIDs[containerID] {
+				m.updateContainerState(containerID, nil, func(state *ContainerState) {
+					state.State = "destroyed"
+				})
 			}
-			m.queueOperation(&AppOperation{
-				Type:            "container_start",
-				ContainerID:     containerID,
-				ContainerName:   containerName,
-				Labels:          ctr.Labels,
-				LabelRevision:   labelRevisionForState(state),
-				PreviousAppName: previousAppName,
-			})
-		} else if storedConfig != nil {
-			slog.Info("发现面板配置的容器", "container", containerName)
-			m.queueStoredConfigOperation(containerID, containerName, ctr.Labels, storedConfig, false)
-		}
+			return true
+		})
+		m.inventoryReady.Store(true)
 	}
-	m.inventoryReady.Store(true)
-	return true
+	m.pruneRetries()
+	m.reconcileContainerLifecycle()
+	m.reconcileRemovalIntents()
 }
 
 func containerStateFromSummary(ctr container.Summary) *ContainerState {
@@ -1991,43 +1940,6 @@ func (m *Monitor) Stop() {
 	})
 }
 
-// Registry returns the app registry for external access (e.g., by server)
-func (m *Monitor) Registry() *app.Registry {
-	return m.registry
-}
-
-// registerAppFromConfig creates and registers an App instance from fpkgen.AppConfig
-func (m *Monitor) registerAppFromConfig(config *fpkgen.AppConfig, containerID, containerName string) {
-	appInstance := cloneAppConfig(config)
-	appInstance.ContainerID = containerID
-	appInstance.ContainerName = containerName
-	appInstance.Status = app.StatusRunning
-
-	m.registry.Register(&appInstance)
-	slog.Debug("已注册应用", "app", config.AppName, "entries", len(appInstance.Entries))
-}
-
-func cloneAppEntries(entries []app.Entry) []app.Entry {
-	cloned := append([]app.Entry(nil), entries...)
-	for i := range cloned {
-		cloned[i].FileTypes = append([]string(nil), entries[i].FileTypes...)
-		if entries[i].Control != nil {
-			control := *entries[i].Control
-			cloned[i].Control = &control
-		}
-	}
-	return cloned
-}
-
-func cloneAppConfig(config *fpkgen.AppConfig) app.App {
-	cloned := *config
-	cloned.Entries = cloneAppEntries(config.Entries)
-	cloned.Volumes = append([]app.VolumeMapping(nil), config.Volumes...)
-	cloned.Environment = append([]string(nil), config.Environment...)
-	cloned.Labels = maps.Clone(config.Labels)
-	return cloned
-}
-
 func populateLegacyEntryFields(appInstance *app.App) {
 	entry := appInstance.GetDefaultEntry()
 	if entry == nil {
@@ -2045,18 +1957,6 @@ func labelOrDefault(labels map[string]string, key, fallback string) string {
 		return value
 	}
 	return fallback
-}
-
-func (m *Monitor) defaultPortForContainer(containerID string, labels map[string]string) string {
-	if port := labels["watchcow.service_port"]; port != "" {
-		return port
-	}
-
-	value, ok := m.containers.Load(containerID)
-	if !ok {
-		return ""
-	}
-	return firstHostPort(webPortsForState(value.(*ContainerState)))
 }
 
 func firstHostPort(ports map[string]string) string {
@@ -2089,42 +1989,12 @@ func webPortsForState(state *ContainerState) map[string]string {
 	return state.Ports
 }
 
-// registerAppFromLabels creates and registers an App instance from container labels
-// Used when app is already installed and we need to reconstruct the app info
-func (m *Monitor) registerAppFromLabels(appName, containerID, containerName string, labels map[string]string) {
-	defaultPort := m.defaultPortForContainer(containerID, labels)
-	image := ""
-	if value, ok := m.containers.Load(containerID); ok {
-		image = value.(*ContainerState).Image
-	}
+// EntriesFromLabels resolves entry defaults exactly as for an installed package.
+func EntriesFromLabels(containerName, image string, labels, ports map[string]string) []app.Entry {
 	displayName := labelOrDefault(labels, "watchcow.display_name", fpkgen.PrettifyName(containerName))
-	appInstance := &app.App{
-		AppName:       appName,
-		Version:       labelOrDefault(labels, "watchcow.version", "1.0.0"),
-		DisplayName:   displayName,
-		Description:   labelOrDefault(labels, "watchcow.desc", fmt.Sprintf("Docker container: %s", image)),
-		Maintainer:    labelOrDefault(labels, "watchcow.maintainer", "WatchCow"),
-		ContainerID:   containerID,
-		ContainerName: containerName,
-		Image:         image,
-		Protocol:      labelOrDefault(labels, "watchcow.protocol", "http"),
-		Port:          defaultPort,
-		Path:          labelOrDefault(labels, "watchcow.path", "/"),
-		UIType:        labelOrDefault(labels, "watchcow.ui_type", "url"),
-		AllUsers:      labelOrDefault(labels, "watchcow.all_users", "true") == "true",
-		Icon:          labelOrDefault(labels, "watchcow.icon", fpkgen.DefaultIconForImage(image)),
-		Labels:        maps.Clone(labels),
-		Status:        app.StatusRunning,
-		Entries:       make([]app.Entry, 0),
-	}
-
-	// Parse entries from labels using fpkgen's ParseEntries
-	defaultIcon := appInstance.Icon
-	appInstance.Entries = cloneAppEntries(fpkgen.ParseEntries(labels, appInstance.DisplayName, defaultIcon, defaultPort))
-	populateLegacyEntryFields(appInstance)
-
-	m.registry.Register(appInstance)
-	slog.Debug("已按标签注册应用", "app", appName, "entries", len(appInstance.Entries))
+	icon := labelOrDefault(labels, "watchcow.icon", fpkgen.DefaultIconForImage(image))
+	port := labelOrDefault(labels, "watchcow.service_port", firstHostPort(ports))
+	return fpkgen.ParseEntries(labels, displayName, icon, port)
 }
 
 // ContainerInfo represents container information for the dashboard.
@@ -2140,25 +2010,32 @@ type ContainerInfo struct {
 	NetworkMode       string
 }
 
-// ListAllContainers returns all containers from the internal state map.
+// ListAllContainers reads one current Docker snapshot for this request.
 func (m *Monitor) ListAllContainers(ctx context.Context) ([]ContainerInfo, error) {
-	var result []ContainerInfo
-	m.containers.Range(func(key, value any) bool {
-		state := value.(*ContainerState)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	list, err := m.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+	if err != nil {
+		return nil, err
+	}
+	result := make([]ContainerInfo, 0, len(list.Items))
+	for _, row := range list.Items {
+		state := containerStateFromSummary(row)
 		result = append(result, ContainerInfo{
-			ID:                state.ContainerID,
-			Name:              state.ContainerName,
-			Image:             state.Image,
-			State:             state.State,
-			Ports:             maps.Clone(webPortsForState(state)),
-			IdentityPorts:     maps.Clone(state.Ports),
-			LegacyPortOptions: cloneStringSliceMap(state.LegacyPortOptions),
-			Labels:            maps.Clone(state.Labels),
-			NetworkMode:       state.NetworkMode,
+			ID: state.ContainerID, Name: state.ContainerName, Image: state.Image, State: state.State,
+			Ports: state.WebPorts, IdentityPorts: state.Ports, LegacyPortOptions: state.LegacyPortOptions,
+			Labels: state.Labels, NetworkMode: state.NetworkMode,
 		})
-		return true
-	})
+	}
 	return result, nil
+}
+
+// LabelAppName returns the package claimed by the container's current labels.
+func LabelAppName(labels map[string]string, containerName string) string {
+	if !shouldInstall(labels) {
+		return ""
+	}
+	return getAppNameFromLabels(labels, containerName)
 }
 
 // TriggerUninstall queues an app uninstall operation (called from dashboard when config is deleted).

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -151,14 +152,7 @@ func (s *DashboardStorage) Get(key ContainerKey) *StoredConfig {
 
 // Set stores a configuration.
 func (s *DashboardStorage) Set(cfg *StoredConfig) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.updateAndSaveLocked(func(configs map[ContainerKey]*StoredConfig) {
-		stored := cloneStoredConfig(cfg)
-		reconcileStoredAppName(stored, stored.Key)
-		configs[stored.Key] = stored
-	})
+	return s.Replace(nil, cfg)
 }
 
 // Replace stores cfg and removes obsolete keys in the same persisted update.
@@ -167,13 +161,20 @@ func (s *DashboardStorage) Replace(obsolete []ContainerKey, cfg *StoredConfig) e
 	defer s.mu.Unlock()
 
 	return s.updateAndSaveLocked(func(configs map[ContainerKey]*StoredConfig) {
+		previous := configs[cfg.Key]
 		for _, key := range obsolete {
+			if previous == nil && configs[key] != nil && configs[key].AppName == cfg.AppName {
+				previous = configs[key]
+			}
 			if key != cfg.Key {
 				delete(configs, key)
 			}
 		}
 		stored := cloneStoredConfig(cfg)
 		reconcileStoredAppName(stored, stored.Key)
+		if stored.Pending && previous != nil && previous.AppName == stored.AppName {
+			stored.PreviousRoutes = previous.redirectEntries()
+		}
 		configs[stored.Key] = stored
 	})
 }
@@ -317,6 +318,7 @@ func (s *DashboardStorage) MarkApplied(key, revision string) error {
 	return s.updateAndSaveLocked(func(configs map[ContainerKey]*StoredConfig) {
 		cfg := configs[ContainerKey(key)]
 		cfg.Pending = false
+		cfg.PreviousRoutes = nil
 		cfg.LastError = ""
 	})
 }
@@ -333,6 +335,7 @@ func (s *DashboardStorage) MarkFailed(key, revision, message string) error {
 	}
 	return s.updateAndSaveLocked(func(configs map[ContainerKey]*StoredConfig) {
 		config := configs[ContainerKey(key)]
+		config.PreviousRoutes = config.redirectEntries()
 		config.LastError = message
 		if !config.Deleting {
 			config.Pending = true
@@ -348,6 +351,7 @@ func (s *DashboardStorage) MarkDeleting(keys []ContainerKey) error {
 	return s.updateAndSaveLocked(func(configs map[ContainerKey]*StoredConfig) {
 		for _, key := range keys {
 			if cfg, ok := configs[key]; ok {
+				cfg.PreviousRoutes = cfg.redirectEntries()
 				cfg.Deleting = true
 				cfg.Pending = false
 				cfg.LastError = ""
@@ -400,6 +404,9 @@ func (s *DashboardStorage) MigrateLegacy(oldKey, newKey string) (*docker.StoredC
 	migrated.Key = current
 	reconcileMigratedRuntimeConfig(migrated, old, current)
 	reconcileStoredAppName(migrated, current)
+	if migrated.AppName == cfg.AppName && (migrated.Pending || migrated.LastError != "") {
+		migrated.PreviousRoutes = cfg.redirectEntries()
+	}
 	if err := s.updateAndSaveLocked(func(configs map[ContainerKey]*StoredConfig) {
 		delete(configs, old)
 		configs[current] = migrated
@@ -626,6 +633,7 @@ func cloneStoredConfig(cfg *StoredConfig) *StoredConfig {
 		return nil
 	}
 	copy := *cfg
+	copy.PreviousRoutes = slices.Clone(cfg.PreviousRoutes)
 	if cfg.Entries != nil {
 		copy.Entries = append([]StoredEntry(nil), cfg.Entries...)
 		for i := range copy.Entries {

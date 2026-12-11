@@ -1,25 +1,68 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"html/template"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 
 	"watchcow/internal/app"
+	"watchcow/internal/docker"
 	"watchcow/web"
 )
 
-// RedirectHandler handles redirect requests via HTTP
 type RedirectHandler struct {
-	registry *app.Registry
+	lookup func(context.Context, string) (*app.App, error)
 }
 
-// NewRedirectHandler creates a new redirect handler with registry access
-func NewRedirectHandler(registry *app.Registry) *RedirectHandler {
-	return &RedirectHandler{registry: registry}
+func NewRedirectHandler(lookup func(context.Context, string) (*app.App, error)) *RedirectHandler {
+	return &RedirectHandler{lookup: lookup}
+}
+
+var errAmbiguousRedirect = errors.New("多个容器使用同一个应用名，无法确定跳转目标")
+
+// ResolveRedirectApp uses the same live container identities and persisted
+// dashboard configuration as the list view, independently of the worker.
+func (h *DashboardHandler) ResolveRedirectApp(ctx context.Context, name string) (*app.App, error) {
+	containers, err := h.listContainers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var match *app.App
+	running, ambiguous := false, false
+	for _, c := range containers {
+		var entries []app.Entry
+		if labelName := docker.LabelAppName(c.Labels, c.Name); labelName != "" {
+			if labelName != name {
+				continue
+			}
+			entries = docker.EntriesFromLabels(c.Name, c.Image, c.Labels, c.Ports)
+		} else if c.Config != nil && c.Config.AppName == name {
+			entries = c.Config.redirectEntries()
+		}
+		if len(entries) == 0 {
+			continue
+		}
+		// A stopped predecessor may coexist with its running replacement.
+		active := c.State == "running"
+		if match != nil && (running || !active) {
+			if active == running {
+				ambiguous = true
+			}
+			continue
+		}
+		match = &app.App{AppName: name, Entries: entries}
+		running, ambiguous = active, false
+	}
+	if ambiguous {
+		return nil, errAmbiguousRedirect
+	}
+	return match, nil
 }
 
 // validQueryStringPattern matches safe query string format: key=value(&key=value)*
@@ -117,8 +160,16 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		entryName = ""
 	}
 
-	// Look up app in registry
-	appInstance := h.registry.Get(appName)
+	appInstance, err := h.lookup(r.Context(), appName)
+	if errors.Is(err, errAmbiguousRedirect) {
+		h.outputError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
+		slog.Warn("读取跳转入口失败", "app", appName, "error", err)
+		h.outputError(w, http.StatusServiceUnavailable, "暂时无法读取容器或面板配置，请稍后重试")
+		return
+	}
 	if appInstance == nil {
 		h.outputError(w, http.StatusNotFound, fmt.Sprintf("App not found: %s", appName))
 		return

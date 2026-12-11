@@ -133,8 +133,6 @@ func runServerMode(socketPath string, debug bool) {
 	monitor.SetConfigProvider(dashboardStorage)
 
 	// Step 3: Create HTTP handlers and router
-	redirectHandler := server.NewRedirectHandler(monitor.Registry())
-
 	dashboardHandler, err := server.NewDashboardHandler(dashboardStorage, monitor, monitor,
 		server.WithEventLog(eventStore, logger))
 	if err != nil {
@@ -142,6 +140,7 @@ func runServerMode(socketPath string, debug bool) {
 		os.Exit(1)
 	}
 
+	redirectHandler := server.NewRedirectHandler(dashboardHandler.ResolveRedirectApp)
 	router := server.NewRouter(redirectHandler, dashboardHandler)
 
 	// Step 4: Create server with monitor injected

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"image"
@@ -143,7 +144,14 @@ func (h *DashboardHandler) Mount(r chi.Router) {
 func (h *DashboardHandler) listContainers(ctx context.Context) ([]ContainerInfo, error) {
 	containers, err := h.lister.ListAllContainers(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("读取 Docker 容器列表失败: %w", err)
+	}
+
+	// Read the atomically committed gob once, so every row uses the same
+	// generation even when a config is saved during this request.
+	storage := &DashboardStorage{}
+	if err := storage.tryLoadFrom(h.storage.filePath); err != nil {
+		return nil, fmt.Errorf("读取面板配置失败: %w", err)
 	}
 
 	result := make([]ContainerInfo, 0, len(containers))
@@ -161,8 +169,8 @@ func (h *DashboardHandler) listContainers(ctx context.Context) ([]ContainerInfo,
 		if hasCanonicalIdentity {
 			key = NewContainerKeyForContainer(c.Image, c.Name, identityPorts)
 		}
-		legacyCandidates[i] = h.storage.FindCompatibleKeys(c.Image, identityPorts, c.LegacyPortOptions)
-		namedCandidates[i] = h.storage.FindNamedKeys(c.Name)
+		legacyCandidates[i] = storage.FindCompatibleKeys(c.Image, identityPorts, c.LegacyPortOptions)
+		namedCandidates[i] = storage.FindNamedKeys(c.Name)
 		hasLabelConfig := c.Labels["watchcow.enable"] == "true"
 
 		info := ContainerInfo{
@@ -177,7 +185,7 @@ func (h *DashboardHandler) listContainers(ctx context.Context) ([]ContainerInfo,
 			HasLabelConfig: hasLabelConfig,
 			ConfigKey:      key,
 		}
-		if h.storage.Has(key) {
+		if storage.Has(key) {
 			exactKeys[key] = true
 		}
 		result = append(result, info)
@@ -196,14 +204,14 @@ func (h *DashboardHandler) listContainers(ctx context.Context) ([]ContainerInfo,
 
 	for i := range result {
 		info := &result[i]
-		if h.storage.Has(info.Key) {
+		if storage.Has(info.Key) {
 			info.HasStoredConfig = true
-			info.Config = h.storage.Get(info.Key)
+			info.Config = storage.Get(info.Key)
 			for _, candidate := range legacyCandidates[i] {
 				if legacyClaims[candidate] != 1 || isNamedContainerKey(candidate) {
 					continue
 				}
-				if candidateConfig := h.storage.Get(candidate); candidateConfig != nil && candidateConfig.AppName == info.Config.AppName {
+				if candidateConfig := storage.Get(candidate); candidateConfig != nil && candidateConfig.AppName == info.Config.AppName {
 					info.LegacyConfigKeys = appendUniqueContainerKey(info.LegacyConfigKeys, candidate)
 				} else {
 					info.LegacyConfigConflict = true
@@ -213,7 +221,7 @@ func (h *DashboardHandler) listContainers(ctx context.Context) ([]ContainerInfo,
 				if candidate == info.Key {
 					continue
 				}
-				if candidateConfig := h.storage.Get(candidate); candidateConfig != nil && candidateConfig.AppName == info.Config.AppName {
+				if candidateConfig := storage.Get(candidate); candidateConfig != nil && candidateConfig.AppName == info.Config.AppName {
 					info.LegacyConfigKeys = appendUniqueContainerKey(info.LegacyConfigKeys, candidate)
 				} else {
 					info.LegacyConfigConflict = true
@@ -225,7 +233,7 @@ func (h *DashboardHandler) listContainers(ctx context.Context) ([]ContainerInfo,
 			info.ConfigKey = namedCandidates[i][0]
 			info.LegacyConfigKeys = []ContainerKey{namedCandidates[i][0]}
 			info.HasStoredConfig = true
-			info.Config = h.storage.Get(info.ConfigKey)
+			info.Config = storage.Get(info.ConfigKey)
 			continue
 		}
 		if len(namedCandidates[i]) > 1 {
@@ -237,7 +245,7 @@ func (h *DashboardHandler) listContainers(ctx context.Context) ([]ContainerInfo,
 			info.ConfigKey = legacyCandidates[i][0]
 			info.LegacyConfigKeys = []ContainerKey{legacyCandidates[i][0]}
 			info.HasStoredConfig = true
-			info.Config = h.storage.Get(info.ConfigKey)
+			info.Config = storage.Get(info.ConfigKey)
 		} else if len(legacyCandidates[i]) > 0 {
 			info.LegacyConfigConflict = true
 			for _, candidate := range legacyCandidates[i] {
@@ -286,6 +294,8 @@ func (h *DashboardHandler) getContainer(ctx context.Context, key ContainerKey) (
 	return nil, fmt.Errorf("container not found: %s", key)
 }
 
+var errContainerNotFound = errors.New("未找到容器")
+
 // getContainerByID fetches a single container by its ID.
 func (h *DashboardHandler) getContainerByID(ctx context.Context, id string) (*ContainerInfo, error) {
 	containers, err := h.listContainers(ctx)
@@ -299,7 +309,7 @@ func (h *DashboardHandler) getContainerByID(ctx context.Context, id string) (*Co
 		}
 	}
 
-	return nil, fmt.Errorf("container not found: %s", id)
+	return nil, errContainerNotFound
 }
 
 // handleDashboard renders the main dashboard page.
@@ -318,7 +328,8 @@ func (h *DashboardHandler) handleDashboard(w http.ResponseWriter, r *http.Reques
 
 // containerListData holds data for the container list partial.
 type containerListData struct {
-	Containers []ContainerInfo
+	Unavailable bool
+	Containers  []ContainerInfo
 }
 
 // handleContainerList renders the container list partial (HTMX).
@@ -328,15 +339,12 @@ func (h *DashboardHandler) handleContainerList(w http.ResponseWriter, r *http.Re
 	containers, err := h.listContainers(ctx)
 	if err != nil {
 		slog.Error("获取容器列表失败", "error", err)
-		h.renderError(w, http.StatusInternalServerError, "获取容器列表失败")
-		return
 	}
-
-	data := containerListData{
-		Containers: containers,
-	}
-
+	data := containerListData{Containers: containers, Unavailable: err != nil}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
 	if err := h.tmpl.ExecuteTemplate(w, "container_list", data); err != nil {
 		slog.Error("渲染容器列表失败", "error", err)
 	}
@@ -361,12 +369,12 @@ func (h *DashboardHandler) handleContainerForm(w http.ResponseWriter, r *http.Re
 
 	container, err := h.getContainerByID(ctx, containerID)
 	if err != nil {
-		h.renderError(w, http.StatusNotFound, "未找到容器")
+		h.renderContainerLookupError(w, err)
 		return
 	}
 	noteRequest(r, "container", container.Name)
 	// Get stored config or create default
-	config := h.storage.Get(container.ConfigKey)
+	config := container.Config
 	if configOperationInProgress(container, config) {
 		// A stale list can race with an operation starting. Return the live list so
 		// HTMX keeps polling instead of opening an immediately stale form.
@@ -404,7 +412,7 @@ func (h *DashboardHandler) handleContainerSave(w http.ResponseWriter, r *http.Re
 	// Get container to verify it exists and isn't label-configured
 	container, err := h.getContainerByID(ctx, containerID)
 	if err != nil {
-		h.renderError(w, http.StatusNotFound, "未找到容器")
+		h.renderContainerLookupError(w, err)
 		return
 	}
 	noteRequest(r, "container", container.Name)
@@ -577,7 +585,7 @@ func (h *DashboardHandler) handleContainerDelete(w http.ResponseWriter, r *http.
 	// Get container to find its key
 	container, err := h.getContainerByID(ctx, containerID)
 	if err != nil {
-		h.renderError(w, http.StatusNotFound, "未找到容器")
+		h.renderContainerLookupError(w, err)
 		return
 	}
 	noteRequest(r, "container", container.Name)
@@ -846,6 +854,15 @@ func dashboardConfigRevision(config *StoredConfig) string {
 	}
 	digest := sha256.Sum256(data)
 	return hex.EncodeToString(digest[:16])
+}
+
+func (h *DashboardHandler) renderContainerLookupError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errContainerNotFound) {
+		h.renderError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	slog.Warn("查询容器失败", "error", err)
+	h.renderError(w, http.StatusServiceUnavailable, "暂时无法读取容器或面板配置，请稍后重试")
 }
 
 // renderError renders an error message.

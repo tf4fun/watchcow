@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,8 +11,8 @@ import (
 	"watchcow/internal/app"
 )
 
-// createTestRegistry creates a registry with test apps for testing
-func createTestRegistry() *app.Registry {
+// createTestLookup supplies the apps used in HTTP rendering tests.
+func createTestLookup() func(context.Context, string) (*app.App, error) {
 	registry := app.NewRegistry()
 
 	// Add test app: watchcow.nginx with redirect
@@ -65,13 +67,12 @@ func createTestRegistry() *app.Registry {
 		},
 	})
 
-	return registry
+	return func(_ context.Context, name string) (*app.App, error) { return registry.Get(name), nil }
 }
 
 // TestRedirectHandler_AppLookup tests redirect via app registry lookup
 func TestRedirectHandler_AppLookup(t *testing.T) {
-	registry := createTestRegistry()
-	handler := NewRedirectHandler(registry)
+	handler := NewRedirectHandler(createTestLookup())
 
 	// Test: /redirect/watchcow.nginx/_/index.html (default entry)
 	req := httptest.NewRequest("GET", "/redirect/watchcow.nginx/_/index.html", nil)
@@ -113,8 +114,7 @@ func TestRedirectHandler_AppLookup(t *testing.T) {
 
 // TestRedirectHandler_NamedEntry tests redirect with named entry
 func TestRedirectHandler_NamedEntry(t *testing.T) {
-	registry := createTestRegistry()
-	handler := NewRedirectHandler(registry)
+	handler := NewRedirectHandler(createTestLookup())
 
 	// Test: /redirect/watchcow.testapp/admin/dashboard
 	req := httptest.NewRequest("GET", "/redirect/watchcow.testapp/admin/dashboard", nil)
@@ -138,8 +138,7 @@ func TestRedirectHandler_NamedEntry(t *testing.T) {
 
 // TestRedirectHandler_RootPath tests redirect with root path
 func TestRedirectHandler_RootPath(t *testing.T) {
-	registry := createTestRegistry()
-	handler := NewRedirectHandler(registry)
+	handler := NewRedirectHandler(createTestLookup())
 
 	// Test: /redirect/watchcow.testapp/_ (default entry, root path)
 	req := httptest.NewRequest("GET", "/redirect/watchcow.testapp/_", nil)
@@ -160,8 +159,7 @@ func TestRedirectHandler_RootPath(t *testing.T) {
 
 // TestRedirectHandler_WithQueryString tests redirect with query string
 func TestRedirectHandler_WithQueryString(t *testing.T) {
-	registry := createTestRegistry()
-	handler := NewRedirectHandler(registry)
+	handler := NewRedirectHandler(createTestLookup())
 
 	req := httptest.NewRequest("GET", "/redirect/watchcow.testapp/_/api/data?foo=bar&baz=123", nil)
 	w := httptest.NewRecorder()
@@ -183,8 +181,7 @@ func TestRedirectHandler_WithQueryString(t *testing.T) {
 
 // TestRedirectHandler_AppNotFound tests error when app not found
 func TestRedirectHandler_AppNotFound(t *testing.T) {
-	registry := createTestRegistry()
-	handler := NewRedirectHandler(registry)
+	handler := NewRedirectHandler(createTestLookup())
 
 	req := httptest.NewRequest("GET", "/redirect/nonexistent.app/_/path", nil)
 	w := httptest.NewRecorder()
@@ -203,8 +200,7 @@ func TestRedirectHandler_AppNotFound(t *testing.T) {
 }
 
 func TestRedirectHandler_ErrorEscapesHTML(t *testing.T) {
-	registry := createTestRegistry()
-	handler := NewRedirectHandler(registry)
+	handler := NewRedirectHandler(createTestLookup())
 
 	req := httptest.NewRequest("GET", "/redirect/%3Cimg%20src=x%20onerror=alert(1)%3E/_/path", nil)
 	w := httptest.NewRecorder()
@@ -227,8 +223,7 @@ func TestRedirectHandler_ErrorEscapesHTML(t *testing.T) {
 
 // TestRedirectHandler_EntryNotFound tests error when entry not found
 func TestRedirectHandler_EntryNotFound(t *testing.T) {
-	registry := createTestRegistry()
-	handler := NewRedirectHandler(registry)
+	handler := NewRedirectHandler(createTestLookup())
 
 	req := httptest.NewRequest("GET", "/redirect/watchcow.testapp/nonexistent/path", nil)
 	w := httptest.NewRecorder()
@@ -248,8 +243,7 @@ func TestRedirectHandler_EntryNotFound(t *testing.T) {
 
 // TestRedirectHandler_NoRedirectConfigured tests error when entry has no redirect
 func TestRedirectHandler_NoRedirectConfigured(t *testing.T) {
-	registry := createTestRegistry()
-	handler := NewRedirectHandler(registry)
+	handler := NewRedirectHandler(createTestLookup())
 
 	req := httptest.NewRequest("GET", "/redirect/watchcow.noredirect/_/path", nil)
 	w := httptest.NewRecorder()
@@ -269,8 +263,7 @@ func TestRedirectHandler_NoRedirectConfigured(t *testing.T) {
 
 // TestRedirectHandler_InvalidPath tests error for invalid path format
 func TestRedirectHandler_InvalidPath(t *testing.T) {
-	registry := createTestRegistry()
-	handler := NewRedirectHandler(registry)
+	handler := NewRedirectHandler(createTestLookup())
 
 	// Only appname, no entry
 	req := httptest.NewRequest("GET", "/redirect/watchcow.testapp", nil)
@@ -405,4 +398,62 @@ func TestSanitizeQueryString(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLiveRedirectsBeforeFirstScan(t *testing.T) {
+	h, storage, _ := setupTestHandler(t)
+	lister := h.lister.(*mockContainerLister)
+	router := NewRouter(NewRedirectHandler(h.ResolveRedirectApp), h)
+	request := func(path string, status int, want string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != status || !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("%s: status %d, want %d with %q", path, w.Code, status, want)
+		}
+	}
+
+	labels := lister.containers[1].Labels
+	labels["watchcow.appname"] = "custom.redis"
+	labels["watchcow.admin.redirect"] = "https://first.example"
+	request("/redirect/custom.redis/admin", 200, "first.example")
+	labels["watchcow.admin.redirect"] = "https://second.example"
+	request("/redirect/custom.redis/admin", 200, "second.example")
+	request("/redirect/watchcow.redis/admin", 404, "App not found")
+
+	cfg := &StoredConfig{Key: "nginx:alpine|80:8080", AppName: "watchcow.nginx", Entries: []StoredEntry{{Redirect: "https://applied.example"}}}
+	if err := storage.Set(cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Reopen the store to simulate a cold process, then change the committed
+	// file through the original writer to verify both request paths read it.
+	cold, err := NewDashboardStorage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.storage = cold
+	cfg.Pending, cfg.Revision = true, "new"
+	cfg.Entries[0].Redirect = "https://updated.example"
+	if err := storage.Set(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.MarkFailed(string(cfg.Key), "new", "install failed"); err != nil {
+		t.Fatal(err)
+	}
+	request("/containers", 200, "install failed")
+	request("/redirect/watchcow.nginx/_", 200, "applied.example")
+	if err := storage.MarkApplied(string(cfg.Key), "new"); err != nil {
+		t.Fatal(err)
+	}
+	request("/redirect/watchcow.nginx/_", 200, "updated.example")
+
+	lister.containers[0].Labels = labels
+	request("/redirect/custom.redis/admin", 409, "多个容器")
+	request("/redirect/watchcow.nginx/_", 404, "App not found")
+	lister.err = errors.New("Docker is offline")
+	request("/containers", 503, "正在重试")
+	request("/redirect/custom.redis/admin", 503, "请稍后重试")
+	lister.err = nil
+	lister.containers = nil
+	request("/containers", 200, "未找到容器")
 }

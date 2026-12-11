@@ -4,7 +4,7 @@
     {{template "head_assets" .}}
     <title>WatchCow 配置面板</title>
 </head>
-<body class="dashboard-shell">
+<body class="dashboard-shell" hx-on::before-swap="if (event.detail.xhr.status === 503) event.detail.shouldSwap = true">
     {{template "sidebar" .}}
     <main class="dashboard-main">
         <div class="dashboard-container">

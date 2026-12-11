@@ -179,12 +179,7 @@ func TestGetAppNameFromLabelsPreservesExplicitLabel(t *testing.T) {
 	}
 }
 
-func TestRegisterAppFromLabelsWithRedirectOnlyRestoresDefaultEntry(t *testing.T) {
-	monitor := &Monitor{registry: app.NewRegistry()}
-	monitor.containers.Store("container-id", &ContainerState{
-		Image: "dbeaver/cloudbeaver:24.0.4",
-		Ports: map[string]string{"8978": "18978"},
-	})
+func TestAppFromLabelsWithRedirectOnlyRestoresDefaultEntry(t *testing.T) {
 	labels := map[string]string{
 		"watchcow.enable":                  "true",
 		"watchcow.redirect":                "https://example.com/",
@@ -196,16 +191,11 @@ func TestRegisterAppFromLabelsWithRedirectOnlyRestoresDefaultEntry(t *testing.T)
 		"watchcow.control.access_perm":     "readonly",
 	}
 
-	monitor.registerAppFromLabels("watchcow.cloudbeaver", "container-id", "cloudbeaver", labels)
-
-	registered := monitor.registry.Get("watchcow.cloudbeaver")
-	if registered == nil {
-		t.Fatal("app was not registered")
-	}
-	entry := registered.GetEntry("")
-	if entry == nil {
+	entries := EntriesFromLabels("cloudbeaver", "dbeaver/cloudbeaver:24.0.4", labels, map[string]string{"8978": "18978"})
+	if len(entries) != 1 || entries[0].Name != "" {
 		t.Fatal("default entry was not restored from redirect label")
 	}
+	entry := entries[0]
 	if entry.Redirect != labels["watchcow.redirect"] {
 		t.Errorf("entry redirect = %q, want %q", entry.Redirect, labels["watchcow.redirect"])
 	}
@@ -221,98 +211,18 @@ func TestRegisterAppFromLabelsWithRedirectOnlyRestoresDefaultEntry(t *testing.T)
 	if entry.Control == nil || entry.Control.AccessPerm != "readonly" {
 		t.Errorf("entry control was not restored: %+v", entry.Control)
 	}
-	if registered.Image != "dbeaver/cloudbeaver:24.0.4" {
-		t.Errorf("registered image = %q", registered.Image)
-	}
 }
 
-func TestRegisterAppFromLabelsRestoresGeneratedDisplayName(t *testing.T) {
+func TestAppFromLabelsRestoresGeneratedDisplayName(t *testing.T) {
 	t.Setenv("TRIM_DATA_SHARE_PATHS", "")
 	t.Setenv("WATCHCOW_ICON_CDN_TEMPLATE", "https://icons.example/%s.png")
-	monitor := &Monitor{registry: app.NewRegistry()}
-	monitor.containers.Store("container-id", &ContainerState{
-		Image: "example/my-app:latest",
-		Ports: map[string]string{"8080": "18080"},
-	})
-
-	monitor.registerAppFromLabels("watchcow.my-app", "container-id", "my-app-1", map[string]string{
-		"watchcow.enable": "true",
-	})
-
-	registered := monitor.registry.Get("watchcow.my-app")
-	entry := registered.GetDefaultEntry()
-	if registered.DisplayName != "My App" || registered.Port != "18080" ||
-		registered.Icon != "https://icons.example/my-app.png" || entry == nil || entry.Icon != registered.Icon {
-		t.Errorf("restored app differs from generated defaults: %+v", registered)
+	entries := EntriesFromLabels("my-app-1", "example/my-app:latest", map[string]string{"watchcow.enable": "true"}, map[string]string{"8080": "18080"})
+	if len(entries) != 1 || entries[0].Title != "My App" || entries[0].Port != "18080" || entries[0].Icon != "https://icons.example/my-app.png" {
+		t.Errorf("resolved entries differ from generated defaults: %+v", entries)
 	}
 }
 
-func TestRegisterAppFromConfigPreservesCompleteApp(t *testing.T) {
-	monitor := &Monitor{registry: app.NewRegistry()}
-	config := &app.App{
-		AppName:       "watchcow.test",
-		Version:       "2.0.0",
-		DisplayName:   "Test",
-		Description:   "description",
-		Maintainer:    "maintainer",
-		ContainerID:   "old-id",
-		ContainerName: "old-name",
-		Image:         "test:latest",
-		Protocol:      "https",
-		Port:          "8443",
-		Path:          "/app",
-		UIType:        "iframe",
-		AllUsers:      true,
-		Entries: []app.Entry{{
-			Name:          "admin",
-			Title:         "Admin",
-			Protocol:      "https",
-			Port:          "8443",
-			Path:          "/admin",
-			UIType:        "iframe",
-			AllUsers:      true,
-			Icon:          "icon.png",
-			FileTypes:     []string{"txt"},
-			NoDisplay:     true,
-			Control:       &app.EntryControl{AccessPerm: "readonly", PortPerm: "hidden", PathPerm: "editable"},
-			Redirect:      "https://example.com",
-			ForceExternal: true,
-		}},
-		Volumes:       []app.VolumeMapping{{Source: "/source", Destination: "/dest"}},
-		Environment:   []string{"KEY=value"},
-		Icon:          "app-icon.png",
-		RestartPolicy: "unless-stopped",
-		Labels:        map[string]string{"watchcow.enable": "true"},
-		Status:        app.StatusPending,
-	}
-	want := *config
-	want.ContainerID = "new-id"
-	want.ContainerName = "new-name"
-	want.Status = app.StatusRunning
-
-	monitor.registerAppFromConfig(config, "new-id", "new-name")
-	registered := monitor.registry.Get(config.AppName)
-	if !reflect.DeepEqual(registered, &want) {
-		t.Errorf("registered app did not preserve config\n got: %#v\nwant: %#v", registered, &want)
-	}
-
-	config.Entries[0].FileTypes[0] = "mutated"
-	config.Entries[0].Control.AccessPerm = "mutated"
-	config.Volumes[0].Source = "mutated"
-	config.Environment[0] = "mutated"
-	config.Labels["watchcow.enable"] = "mutated"
-	if registered.Entries[0].FileTypes[0] != "txt" ||
-		registered.Entries[0].Control.AccessPerm != "readonly" ||
-		registered.Volumes[0].Source != "/source" ||
-		registered.Environment[0] != "KEY=value" ||
-		registered.Labels["watchcow.enable"] != "true" {
-		t.Error("registered app shares mutable state with generation config")
-	}
-}
-
-func TestRegisterAppFromStoredConfigPreservesFields(t *testing.T) {
-	monitor := &Monitor{registry: app.NewRegistry()}
-	monitor.containers.Store("container-id", &ContainerState{Image: "test:latest"})
+func TestAppConfigFromStoredPreservesFields(t *testing.T) {
 	stored := &StoredConfig{
 		AppName:     "watchcow.test",
 		DisplayName: "Test",
@@ -335,8 +245,7 @@ func TestRegisterAppFromStoredConfigPreservesFields(t *testing.T) {
 		}},
 	}
 
-	monitor.registerAppFromStoredConfig(stored, "container-id", "test")
-	registered := monitor.registry.Get(stored.AppName)
+	registered := appConfigFromStored(stored, "container-id", "test", "test:latest")
 	if registered == nil || len(registered.Entries) != 1 {
 		t.Fatalf("stored app was not fully registered: %+v", registered)
 	}
@@ -697,30 +606,6 @@ func TestProtocolQualifiedIdentityDistinguishesSinglePortProtocol(t *testing.T) 
 	udp, _ := extractPortMappings(network.PortMap{network.MustParsePort("53/udp"): {{HostPort: "1053"}}})
 	if makeContainerKey("dns:latest", tcp) == makeContainerKey("dns:latest", udp) {
 		t.Fatalf("TCP and UDP identity keys collided: tcp=%v udp=%v", tcp, udp)
-	}
-}
-
-func TestListAllContainersReturnsIndependentPortSnapshots(t *testing.T) {
-	monitor := &Monitor{}
-	monitor.containers.Store("container-id", &ContainerState{
-		ContainerID:       "container-id",
-		Image:             "test:latest",
-		Ports:             map[string]string{"8080/tcp": "18080"},
-		WebPorts:          map[string]string{"8080": "18080"},
-		LegacyPortOptions: map[string][]string{"8080": {"18080", "28080"}},
-	})
-
-	containers, err := monitor.ListAllContainers(context.Background())
-	if err != nil || len(containers) != 1 {
-		t.Fatalf("ListAllContainers() = %v, %v", containers, err)
-	}
-	containers[0].IdentityPorts["8080/tcp"] = "mutated"
-	containers[0].LegacyPortOptions["8080"][0] = "mutated"
-
-	value, _ := monitor.containers.Load("container-id")
-	state := value.(*ContainerState)
-	if state.Ports["8080/tcp"] != "18080" || state.LegacyPortOptions["8080"][0] != "18080" {
-		t.Errorf("ListAllContainers returned shared port state: %+v", state)
 	}
 }
 
