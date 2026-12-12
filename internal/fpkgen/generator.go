@@ -1,7 +1,6 @@
 package fpkgen
 
 import (
-	"context"
 	"fmt"
 	"log/slog"
 	"os"
@@ -13,33 +12,24 @@ import (
 
 	dockercontainer "github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
-	"github.com/moby/moby/client"
 
 	"watchcow/internal/app"
 )
 
 // Generator handles fnOS application package generation from Docker containers
 type Generator struct {
-	dockerClient   *client.Client  // Docker API client
 	templateEngine *TemplateEngine // Template engine for rendering
 }
 
 // NewGenerator creates a new application generator
 func NewGenerator() (*Generator, error) {
-	cli, err := client.New(client.FromEnv)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create Docker client: %w", err)
-	}
-
 	// Initialize template engine
 	tmplEngine, err := NewTemplateEngine()
 	if err != nil {
-		cli.Close()
 		return nil, fmt.Errorf("failed to create template engine: %w", err)
 	}
 
 	return &Generator{
-		dockerClient:   cli,
 		templateEngine: tmplEngine,
 	}, nil
 }
@@ -58,21 +48,13 @@ func TempDir() string {
 
 // GenerateFromContainer creates fnOS app structure from a running container
 // Returns the config, temp directory path (caller should clean up after install)
-func (g *Generator) GenerateFromContainer(ctx context.Context, containerID string) (*AppConfig, string, error) {
-	// 1. Inspect container for full details
-	inspect, err := g.dockerClient.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to inspect container: %w", err)
-	}
-	container := inspect.Container
-
-	// 2. Extract configuration from container
-	config, err := g.extractConfig(&container)
+func (g *Generator) GenerateFromContainer(container *dockercontainer.InspectResponse) (*AppConfig, string, error) {
+	config, err := g.extractConfig(container)
 	if err != nil {
 		return nil, "", err
 	}
 
-	// 3. Create temp directory for app package
+	// Create temp directory for app package
 	appDir, err := os.MkdirTemp(TempDir(), "watchcow-"+config.AppName+"-")
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to create temp directory: %w", err)
@@ -83,7 +65,7 @@ func (g *Generator) GenerateFromContainer(ctx context.Context, containerID strin
 		return nil, "", fmt.Errorf("failed to create directory structure: %w", err)
 	}
 
-	// 4. Generate all files using templates
+	// Generate all files using templates
 	slog.Info("正在生成 fnOS 应用安装包", "app", config.AppName, "container", config.ContainerName)
 
 	data := NewTemplateData(config)
@@ -301,14 +283,6 @@ func (g *Generator) createDirectoryStructure(appDir string) error {
 		}
 	}
 
-	return nil
-}
-
-// Close closes the Docker client
-func (g *Generator) Close() error {
-	if g.dockerClient != nil {
-		return g.dockerClient.Close()
-	}
 	return nil
 }
 

@@ -28,6 +28,11 @@ import (
 	"watchcow/internal/fpkgen"
 )
 
+const (
+	reconcileInterval   = 15 * time.Second
+	eventReconnectDelay = 5 * time.Second
+)
+
 // ConfigProvider provides stored container configurations.
 // Implemented by server.DashboardStorage.
 type ConfigProvider interface {
@@ -115,6 +120,7 @@ type AppOperation struct {
 // Monitor watches Docker containers and manages fnOS app installation
 type Monitor struct {
 	cli            *client.Client
+	apiNegotiation chan struct{}
 	generator      *fpkgen.Generator
 	installer      appInstaller
 	configProvider ConfigProvider
@@ -124,6 +130,8 @@ type Monitor struct {
 	inventoryScanMu      sync.Mutex
 	confirmRemovalsAfter time.Time // protected by inventoryScanMu
 	lastListEmpty        bool
+	eventSubscription    atomic.Uint64
+	scannedSubscription  uint64 // protected by inventoryScanMu
 
 	// Inspect results that cannot change for a container, shared by the
 	// periodic scan and every dashboard/redirect request.
@@ -264,12 +272,13 @@ func NewMonitor() (*Monitor, error) {
 	}
 
 	return &Monitor{
-		cli:       cli,
-		generator: generator,
-		installer: installer,
-		stopCh:    make(chan struct{}),
-		registry:  app.NewRegistry(),
-		opQueue:   make(chan *AppOperation, 100),
+		cli:            cli,
+		apiNegotiation: newAPINegotiation(),
+		generator:      generator,
+		installer:      installer,
+		stopCh:         make(chan struct{}),
+		registry:       app.NewRegistry(),
+		opQueue:        make(chan *AppOperation, 100),
 
 		labelRevisions:     persistedState.LabelRevisions,
 		labelOwners:        persistedState.LabelOwners,
@@ -644,14 +653,22 @@ func (m *Monitor) getStoredConfig(image string, ports map[string]string) *Stored
 }
 
 func (m *Monitor) getStoredConfigForPorts(containerID, image string, ports map[string]string, portOptions map[string][]string) *StoredConfig {
-	return m.lookupStoredConfigForPorts(containerID, image, ports, portOptions, true)
+	return m.lookupStoredConfigForPorts(containerID, image, ports, portOptions, lookupInventory)
 }
 
 func (m *Monitor) peekStoredConfigForPorts(containerID, image string, ports map[string]string, portOptions map[string][]string) *StoredConfig {
-	return m.lookupStoredConfigForPorts(containerID, image, ports, portOptions, false)
+	return m.lookupStoredConfigForPorts(containerID, image, ports, portOptions, lookupReadOnly)
 }
 
-func (m *Monitor) lookupStoredConfigForPorts(containerID, image string, ports map[string]string, portOptions map[string][]string, migrate bool) *StoredConfig {
+type configLookupMode uint8
+
+const (
+	lookupReadOnly configLookupMode = iota
+	lookupInventory
+	lookupStartEvent
+)
+
+func (m *Monitor) lookupStoredConfigForPorts(containerID, image string, ports map[string]string, portOptions map[string][]string, mode configLookupMode) *StoredConfig {
 	if m.configProvider == nil {
 		return nil
 	}
@@ -661,6 +678,9 @@ func (m *Monitor) lookupStoredConfigForPorts(containerID, image string, ports ma
 		state := value.(*ContainerState)
 		containerName, portsIncomplete = state.ContainerName, state.PortsIncomplete
 	}
+	if mode == lookupStartEvent && containerName == "" {
+		return nil
+	}
 	currentKey := makeContainerKeyForName(image, containerName, ports)
 	if config := m.configProvider.GetByKey(currentKey); config != nil {
 		return config
@@ -668,7 +688,7 @@ func (m *Monitor) lookupStoredConfigForPorts(containerID, image string, ports ma
 	if containerName != "" {
 		namedMatches := m.configProvider.GetNamedCandidates(containerName)
 		if len(namedMatches) == 1 {
-			if !migrate {
+			if mode == lookupReadOnly {
 				return namedMatches[0].Config
 			}
 			config, err := m.configProvider.MigrateLegacy(namedMatches[0].Key, currentKey)
@@ -682,7 +702,10 @@ func (m *Monitor) lookupStoredConfigForPorts(containerID, image string, ports ma
 			return nil
 		}
 	}
-	if portsIncomplete {
+	// A start event can arrive before the first successful scan or after
+	// missed events. Only a full inventory can prove unique ownership of
+	// an unnamed config or one saved under a different container name.
+	if mode == lookupStartEvent || portsIncomplete {
 		return nil
 	}
 	matches := m.configProvider.GetCompatibleCandidates(image, ports, portOptions)
@@ -706,7 +729,7 @@ func (m *Monitor) lookupStoredConfigForPorts(containerID, image string, ports ma
 			return nil
 		}
 	}
-	if migrate && matches[0].Key != currentKey {
+	if mode == lookupInventory && matches[0].Key != currentKey {
 		config, err := m.configProvider.MigrateLegacy(matches[0].Key, currentKey)
 		if err != nil {
 			slog.Error("迁移旧版配置标识失败", "old_key", matches[0].Key, "new_key", currentKey, "error", err)
@@ -1056,18 +1079,28 @@ func (m *Monitor) processContainerStartWithMode(ctx context.Context, op *AppOper
 	})
 
 	// Generate app package
-	time.Sleep(2 * time.Second)
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(2 * time.Second):
+	}
 
+	info, err := m.inspectContainer(ctx, op.ContainerID)
+	if err != nil {
+		if ctx.Err() == nil {
+			m.applyFailed(op, "生成应用前读取容器详情失败", err, "container", op.ContainerName)
+		}
+		return
+	}
 	var config *fpkgen.AppConfig
 	var appDir string
-	var err error
 
 	if op.StoredConfig != nil {
 		// Generate from stored config
-		config, appDir, err = m.generateFromStoredConfig(ctx, op.ContainerID, op.StoredConfig)
+		config, appDir, err = m.generateFromStoredConfig(op.ContainerID, info, op.StoredConfig)
 	} else {
 		// Generate from container labels
-		config, appDir, err = m.generator.GenerateFromContainer(ctx, op.ContainerID)
+		config, appDir, err = m.generator.GenerateFromContainer(&info)
 	}
 
 	if err != nil {
@@ -1231,14 +1264,7 @@ func (m *Monitor) clearAppOwnership(appName, exceptContainerID string) {
 }
 
 // generateFromStoredConfig generates an app package from stored config.
-func (m *Monitor) generateFromStoredConfig(ctx context.Context, containerID string, storedCfg *StoredConfig) (*fpkgen.AppConfig, string, error) {
-	// Inspect container for runtime info
-	inspect, err := m.cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to inspect container: %w", err)
-	}
-	info := inspect.Container
-
+func (m *Monitor) generateFromStoredConfig(containerID string, info container.InspectResponse, storedCfg *StoredConfig) (*fpkgen.AppConfig, string, error) {
 	config := appConfigFromStored(storedCfg, containerID, strings.TrimPrefix(info.Name, "/"), info.Config.Image)
 
 	// Create temp directory for app package
@@ -1335,7 +1361,8 @@ func (m *Monitor) processStop(op *AppOperation) {
 	}
 }
 
-// processDestroy handles destroy operation
+// processDestroy only cleans up the destroyed container. Reconcile other
+// containers on the next scan, since a replacement's start may have been missed.
 func (m *Monitor) processDestroy(op *AppOperation) {
 	m.inventoryScanMu.Lock()
 	defer m.inventoryScanMu.Unlock()
@@ -1378,8 +1405,6 @@ func (m *Monitor) processDestroy(op *AppOperation) {
 			slog.Error("无安装器时清除待卸载记录失败", "app", appName, "error", err)
 		}
 	}
-	m.reconcileContainerLifecycle()
-	m.reconcileRemovalIntents()
 }
 
 func (m *Monitor) reconcileContainerLifecycle() {
@@ -1541,8 +1566,11 @@ func (m *Monitor) reconcileRemovalIntents() {
 }
 
 func (m *Monitor) runReconciler(ctx context.Context) {
-	ticker := time.NewTicker(15 * time.Second)
+	// Keep startup and recovery on the same schedule, independently of
+	// whether the event stream has connected or has missed any events.
+	ticker := time.NewTicker(reconcileInterval)
 	defer ticker.Stop()
+	m.scanContainers(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -1615,52 +1643,79 @@ func (m *Monitor) queueOperation(op *AppOperation) bool {
 func (m *Monitor) Start(ctx context.Context) {
 	slog.Info("正在启动 Docker 监控...")
 
+	// Stop must cancel in-flight Docker requests as well as idle workers.
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		defer cancel()
+		select {
+		case <-ctx.Done():
+		case <-m.stopCh:
+		}
+	}()
+
 	// Start operation worker for serializing all state changes
 	go m.runOperationWorker(ctx)
 
-	// listenToDockerEvents scans the existing containers once its event
-	// subscription is active, so nothing that happens meanwhile is missed.
-	// Scanning here as well would queue every container start twice.
 	go m.listenToDockerEvents(ctx)
 	go m.runReconciler(ctx)
 }
 
-// listenToDockerEvents listens to Docker daemon events
 func (m *Monitor) listenToDockerEvents(ctx context.Context) {
-	// Set up event filters
-	// Subscribe to every container event so the run log shows the full
-	// lifecycle; only start/stop/die/destroy drive app operations.
-	eventFilters := make(client.Filters).
-		Add("type", string(events.ContainerEventType))
-
-	eventStream := m.cli.Events(ctx, client.EventsListOptions{
-		Filters: eventFilters,
-	})
-	eventChan, errChan := eventStream.Messages, eventStream.Err
-	// The subscription is active before this catch-up scan, so events that race
-	// with the scan remain queued and are applied afterward. This closes gaps
-	// between the initial scan and subscription, and after reconnects.
-	m.scanContainers(ctx)
-
 	for {
+		err := m.consumeDockerEvents(ctx)
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		slog.Warn("Docker 事件订阅中断，将重新连接", "error", err, "retry_in", formatRetryDelay(eventReconnectDelay))
 		select {
 		case <-ctx.Done():
 			return
 		case <-m.stopCh:
 			return
-		case err, ok := <-errChan:
-			if !ok {
-				m.reconnectDockerEvents(ctx, "Docker 事件错误通道已关闭，正在重连...")
-				return
+		case <-time.After(eventReconnectDelay):
+		}
+	}
+}
+
+func (m *Monitor) consumeDockerEvents(ctx context.Context) error {
+	if err := m.negotiateDockerAPI(ctx); err != nil {
+		return err
+	}
+
+	// Subscribe to every container event so the run log shows the full
+	// lifecycle; only start/stop/die/destroy drive app operations.
+	eventFilters := make(client.Filters).
+		Add("type", string(events.ContainerEventType))
+
+	// Events waits for response headers before returning.
+	// Cancel a stalled connection attempt, but keep a quiet, open stream alive.
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	timer := time.AfterFunc(dockerConnectTimeout, cancel)
+	eventStream := m.cli.Events(streamCtx, client.EventsListOptions{
+		Filters: eventFilters,
+	})
+	if !timer.Stop() {
+		return fmt.Errorf("建立 Docker 事件订阅超时（%s）: %w", dockerConnectTimeout, context.DeadlineExceeded)
+	}
+	// A scan already in progress may predate events missed during the gap.
+	// Wait for a scan started under this subscription before inferring owners.
+	m.eventSubscription.Add(1)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-m.stopCh:
+			return nil
+		case err, ok := <-eventStream.Err:
+			if !ok || err == nil {
+				return errors.New("Docker 事件错误通道已关闭")
 			}
-			if err != nil {
-				m.reconnectDockerEvents(ctx, "Docker 事件流出错，正在重连...", "error", err)
-				return
-			}
-		case event, ok := <-eventChan:
+			return err
+		case event, ok := <-eventStream.Messages:
 			if !ok {
-				m.reconnectDockerEvents(ctx, "Docker 事件通道已关闭，正在重连...")
-				return
+				return errors.New("Docker 事件通道已关闭")
 			}
 			m.eventLogger.log(event)
 			// Only lifecycle events drive app operations. Skipping the rest
@@ -1670,21 +1725,6 @@ func (m *Monitor) listenToDockerEvents(ctx context.Context) {
 				m.handleDockerEvent(ctx, event)
 			}
 		}
-	}
-}
-
-func (m *Monitor) reconnectDockerEvents(ctx context.Context, msg string, args ...any) {
-	slog.Warn(msg, args...)
-	timer := time.NewTimer(5 * time.Second)
-	defer timer.Stop()
-
-	select {
-	case <-ctx.Done():
-		return
-	case <-m.stopCh:
-		return
-	case <-timer.C:
-		go m.listenToDockerEvents(ctx)
 	}
 }
 
@@ -1706,12 +1746,13 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 		m.retries.reset(startRetryKey(containerID), stopRetryKey(containerID))
 
 		// Inspect container to get full info
-		inspect, err := m.cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
+		info, err := m.inspectContainer(ctx, containerID)
 		if err != nil {
-			slog.Debug("获取容器详情失败", "container", containerName, "error", err)
+			if ctx.Err() == nil {
+				slog.Warn("读取启动容器详情失败，将在下次扫描时重新检查", "container", containerName, "id", containerID, "error", err)
+			}
 			return
 		}
-		info := inspect.Container
 
 		identityPorts, webPorts := extractPortMappings(info.NetworkSettings.Ports)
 		legacyPortOptions := legacyPortOptions(info.NetworkSettings.Ports)
@@ -1737,7 +1778,11 @@ func (m *Monitor) handleDockerEvent(ctx context.Context, event events.Message) {
 
 		// Check if should install: either has label config or has stored config
 		hasLabelConfig := shouldInstall(info.Config.Labels)
-		storedConfig := m.getStoredConfigForPorts(containerID, info.Config.Image, identityPorts, legacyPortOptions)
+		if hasLabelConfig && m.scannedSubscription != m.eventSubscription.Load() {
+			slog.Debug("等待全量扫描确认标签应用归属", "container", containerName)
+			return
+		}
+		storedConfig := m.lookupStoredConfigForPorts(containerID, info.Config.Image, identityPorts, legacyPortOptions, lookupStartEvent)
 
 		if hasLabelConfig {
 			previousAppName := ""
@@ -1934,13 +1979,18 @@ func (m *Monitor) scanContainers(ctx context.Context) {
 	m.inventoryScanMu.Lock()
 	defer m.inventoryScanMu.Unlock()
 
-	listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	containers, err := m.listContainerStates(listCtx)
+	subscription := m.eventSubscription.Load()
+	started := time.Now()
+	containers, err := m.listContainerStates(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		// Suspend removal inference. An unrelated failed inspect does not
+		// invalidate the initial scan of a still-connected event stream.
 		m.inventoryReady.Store(false)
 		m.confirmRemovalsAfter = time.Time{}
-		slog.Error("获取容器列表失败", "error", err)
+		slog.Error("扫描 Docker 容器失败，将在下次扫描时重试", "duration", time.Since(started), "error", err)
 		return
 	}
 	// A starting daemon can return an empty or partial list while restoring
@@ -1988,6 +2038,7 @@ func (m *Monitor) scanContainers(ctx context.Context) {
 		})
 		m.inventoryReady.Store(true)
 	}
+	m.scannedSubscription = subscription
 	m.pruneRetries()
 	m.reconcileContainerLifecycle()
 	m.reconcileRemovalIntents()
@@ -2002,6 +2053,12 @@ func (m *Monitor) scanContainers(ctx context.Context) {
 // Both facts are fixed when the container is created, so they are cached per
 // container and each snapshot normally costs a single ContainerList call.
 func (m *Monitor) listContainerStates(ctx context.Context) ([]*ContainerState, error) {
+	// Bound the entire snapshot, including any supplementary inspects.
+	ctx, cancel := context.WithTimeout(ctx, reconcileInterval)
+	defer cancel()
+	if err := m.negotiateDockerAPI(ctx); err != nil {
+		return nil, err
+	}
 	list, err := m.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
 	if err != nil {
 		return nil, err
@@ -2060,11 +2117,11 @@ func (m *Monitor) containerDetails(ctx context.Context, id, listState string, ne
 		return cached, nil
 	}
 
-	inspect, err := m.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	info, err := m.inspectContainer(ctx, id)
 	if err != nil {
 		return containerDetails{}, err
 	}
-	details, live, err := detailsFromInspect(inspect.Container)
+	details, live, err := detailsFromInspect(info)
 	if err != nil {
 		return containerDetails{}, err
 	}
@@ -2184,10 +2241,6 @@ func (m *Monitor) Stop() {
 	m.stopOnce.Do(func() {
 		close(m.stopCh)
 
-		if m.generator != nil {
-			m.generator.Close()
-		}
-
 		if m.cli != nil {
 			if err := m.cli.Close(); err != nil {
 				slog.Warn("关闭 Docker 客户端出错", "error", err)
@@ -2267,11 +2320,9 @@ type ContainerInfo struct {
 	NetworkMode       string
 }
 
-// ListAllContainers reads one current Docker snapshot for this request.
+// ListAllContainers reads a live snapshot for the dashboard and redirects.
 func (m *Monitor) ListAllContainers(ctx context.Context) ([]ContainerInfo, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	states, err := m.listContainerStates(ctx)
+	states, err := m.readLiveSnapshot(ctx)
 	if err != nil {
 		return nil, err
 	}

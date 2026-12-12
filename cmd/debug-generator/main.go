@@ -79,7 +79,6 @@ func main() {
 		slog.Error("Failed to create generator", "error", err)
 		os.Exit(1)
 	}
-	defer generator.Close()
 
 	// Ensure output directory exists
 	if err := os.MkdirAll(*outputDir, 0755); err != nil {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -478,13 +480,18 @@ func TestStoredConfigLookupFindsSameNameAfterImageAndPortChange(t *testing.T) {
 	}
 }
 
-func TestDestroyReconcilesNewlyUniqueLegacyConfig(t *testing.T) {
+func TestScanAfterDestroyReconcilesNewlyUniqueLegacyConfig(t *testing.T) {
 	provider := mapConfigProvider{"redis:latest|": {AppName: "watchcow.redis"}}
-	monitor := &Monitor{
-		configProvider: provider,
-		registry:       app.NewRegistry(),
-		opQueue:        make(chan *AppOperation, 2),
-	}
+	monitor := requestMonitor(t, func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		if req.URL.Path == "/_ping" {
+			rec.Header().Set("Api-Version", "1.51")
+		} else {
+			rec.WriteString(`[{"Id":"a","Names":["/redis-a"],"Image":"redis:latest","State":"running"}]`)
+		}
+		return rec.Result(), nil
+	})
+	monitor.configProvider = provider
 	monitor.containers.Store("a", &ContainerState{
 		ContainerID: "a", ContainerName: "redis-a", Image: "redis:latest", State: "running",
 	})
@@ -492,14 +499,19 @@ func TestDestroyReconcilesNewlyUniqueLegacyConfig(t *testing.T) {
 		ContainerID: "b", ContainerName: "redis-b", Image: "redis:latest", State: "running",
 	})
 
+	monitor.inventoryReady.Store(true)
 	monitor.processDestroy(&AppOperation{ContainerID: "b"})
+	if len(monitor.opQueue) != 0 || provider["redis:latest|"] == nil {
+		t.Fatal("destroy inferred ownership before the next complete scan")
+	}
+	monitor.scanContainers(context.Background())
 	select {
 	case op := <-monitor.opQueue:
 		if op.ContainerID != "a" || op.StoredConfig == nil || op.StoredConfig.Key != "redis:latest|@redis-a" {
 			t.Fatalf("unexpected reconciliation operation: %+v", op)
 		}
 	default:
-		t.Fatal("destroy did not reconcile the newly unique legacy config")
+		t.Fatal("scan did not reconcile the newly unique legacy config")
 	}
 }
 

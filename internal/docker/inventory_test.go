@@ -64,8 +64,12 @@ func TestReconcilerDiscoversContainersWithoutStartEvents(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		responses <- nil // Docker unavailable on the immediate startup scan.
 		go m.runReconciler(ctx)
 		synctest.Wait()
+		if len(responses) != 0 {
+			t.Fatal("initial scan did not run at startup")
+		}
 		tick := func(rows []container.Summary) {
 			responses <- rows
 			time.Sleep(15 * time.Second)
@@ -75,7 +79,6 @@ func TestReconcilerDiscoversContainersWithoutStartEvents(t *testing.T) {
 			}
 		}
 
-		tick(nil)                   // Docker unavailable
 		tick([]container.Summary{}) // A successful empty list must not uninstall the old packages.
 		tick([]container.Summary{web})
 		rows := []container.Summary{web, notes}
