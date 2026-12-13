@@ -54,7 +54,9 @@ go run ./cmd/debug-generator
 - Maintains operation queue for serializing appcenter-cli calls
 - Tracks container states (installed/not installed)
 - Event handling: start → install/start app, die → stop app (stop only marks the container exited; docker stop emits both), destroy → uninstall app
-- Periodic check (`runReconciler`, every 15s) compares in-memory state only; when everything agrees it queues, logs and writes nothing (appcenter-cli `list` results are cached until the next operation). Mismatches are queued through `queueReconcileOperation`, which skips work already queued or still in backoff
+- `runReconciler` reads all Docker containers immediately and every 15s, independently of the event subscription. A failed scan logs the error, suspends removal inference and retries on the next tick. `queueReconcileOperation` skips work already queued or still in backoff
+- A start event can use an exact or stable-name dashboard configuration. Matching by image and ports waits for a full scan. After an event subscription starts, wait for a scan started under that subscription before queuing label installs from events. A destroy operation only cleans up the destroyed container
+- Docker API negotiation and event stream setup each have a 5s timeout. A connected event stream can stay idle indefinitely. Container inspects and live dashboard or redirect lookups have a 10s budget. A live lookup can send one extra read on a transient error or after 5s, canceling any outstanding read on success. See `internal/docker/requests.go`
 - Retry backoff (`docker/retry.go`): failures are reported with `operationFailed(key, …)` (logs `error`, `failures`, `retry_in`) and cleared with `operationSucceeded` (logs "重试成功" after failures). Waits after consecutive failures: 15s, 1m, 5m, 30m, 2h, 6h, then 24h. Keys: `start:<container>`, `stop:<container>`, `uninstall:<app>`. Docker events and dashboard actions always run at once and reset the backoff (container start, saved config, dashboard delete); state is in memory only
 
 **1b. Run Log (`internal/eventlog/`, `internal/server/logs.go`)**

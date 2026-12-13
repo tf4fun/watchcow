@@ -3,6 +3,9 @@
      hx-trigger="every 3s"
      hx-target="#main-content"
      hx-swap="innerHTML">
+    {{if .Unavailable}}
+    <p role="alert">暂时无法读取容器或面板配置，正在重试…</p>
+    {{else}}
     <header class="view-header">
         <div>
             <h2 class="view-title">容器</h2>
@@ -118,4 +121,5 @@
             </tbody>
         </table>
     </div>
+    {{end}}
 </div>

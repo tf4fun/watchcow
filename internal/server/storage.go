@@ -2,10 +2,13 @@ package server
 
 import (
 	"encoding/gob"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +17,8 @@ import (
 	"watchcow/internal/app"
 	"watchcow/internal/docker"
 )
+
+var errStorageReadOnly = errors.New("面板配置文件读取失败，已暂停写入。请恢复 dashboard.gob 后重启 WatchCow")
 
 type storageFile interface {
 	io.Writer
@@ -26,6 +31,7 @@ type DashboardStorage struct {
 	mu         sync.RWMutex
 	configs    map[ContainerKey]*StoredConfig
 	filePath   string
+	readOnly   bool
 	createFile func(string) (storageFile, error)
 	renameFile func(string, string) error
 }
@@ -58,7 +64,8 @@ func NewDashboardStorage() (*DashboardStorage, error) {
 
 	// Load existing data
 	if err := s.load(); err != nil {
-		slog.Warn("读取配置存储失败，将以空配置启动", "path", filePath, "error", err)
+		s.readOnly = true
+		slog.Warn("读取配置存储失败，已暂停写入", "path", filePath, "error", err)
 	} else {
 		if count, err := s.migrateStoredAppNames(); err != nil {
 			slog.Warn("保存迁移后的应用名失败", "path", filePath, "error", err)
@@ -76,34 +83,59 @@ func NewDashboardStorage() (*DashboardStorage, error) {
 func (s *DashboardStorage) load() error {
 	tmpPath := s.filePath + ".tmp"
 
-	// Check for interrupted atomic write: .tmp exists but main file is missing or stale
-	if _, err := os.Stat(tmpPath); err == nil {
-		if s.tryLoadFrom(tmpPath) == nil {
-			slog.Info("已从未完成的保存中恢复配置存储", "path", tmpPath)
-			// Promote tmp to main file
-			os.Rename(tmpPath, s.filePath)
-			return nil
+	tmp, tmpErr := readStoredConfigs(tmpPath)
+	if tmpErr == nil {
+		// Serve the recovered data even if promoting it fails; the caller then
+		// keeps the store read-only so nothing overwrites either file.
+		s.configs = tmp
+		if err := s.renameFile(tmpPath, s.filePath); err != nil {
+			return err
 		}
-		// tmp is corrupt, discard it
-		os.Remove(tmpPath)
+		slog.Info("已从未完成的保存中恢复配置存储", "path", tmpPath)
+		return nil
 	}
 
-	return s.tryLoadFrom(s.filePath)
+	configs, err := readStoredConfigs(s.filePath)
+	if err == nil {
+		// An unreadable .tmp next to a valid file is a save that never
+		// committed; the next save overwrites it.
+		s.configs = configs
+		return nil
+	}
+	if !os.IsNotExist(err) {
+		return err
+	}
+	if os.IsNotExist(tmpErr) {
+		return nil // First startup.
+	}
+	// Saves replace the main file only by renaming a complete .tmp over it, so
+	// without a main file nothing was ever committed. Set an undecodable .tmp
+	// aside instead of blocking writes forever. Other read errors (such as
+	// permissions) still keep the store read-only.
+	var pathErr *os.PathError
+	if errors.As(tmpErr, &pathErr) {
+		return tmpErr
+	}
+	aside := fmt.Sprintf("%s.corrupt-%s", tmpPath, time.Now().Format("20060102-150405"))
+	if renameErr := s.renameFile(tmpPath, aside); renameErr != nil {
+		return errors.Join(tmpErr, renameErr)
+	}
+	slog.Warn("未提交的配置存储已损坏，已移到旁边并以空配置启动", "path", aside, "error", tmpErr)
+	return nil
 }
 
-// tryLoadFrom attempts to load configs from a specific file path.
-func (s *DashboardStorage) tryLoadFrom(path string) error {
+func readStoredConfigs(path string) (map[ContainerKey]*StoredConfig, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
+		return nil, err
 	}
 	defer f.Close()
 
-	decoder := gob.NewDecoder(f)
-	return decoder.Decode(&s.configs)
+	configs := make(map[ContainerKey]*StoredConfig)
+	if err := gob.NewDecoder(f).Decode(&configs); err != nil {
+		return nil, err
+	}
+	return configs, nil
 }
 
 // save writes configurations to disk using atomic write (write-to-temp + rename)
@@ -139,6 +171,19 @@ func (s *DashboardStorage) save() error {
 	return nil
 }
 
+// snapshot returns a read-only view of the current immutable config generation.
+// Because every mutation replaces s.configs via updateAndSaveLocked, reading
+// through the returned snapshot sees one consistent generation without disk I/O.
+func (s *DashboardStorage) snapshot() *DashboardStorage {
+	if s == nil {
+		return &DashboardStorage{}
+	}
+	s.mu.RLock()
+	configs := s.configs
+	s.mu.RUnlock()
+	return &DashboardStorage{configs: configs}
+}
+
 // Get retrieves a configuration by key.
 func (s *DashboardStorage) Get(key ContainerKey) *StoredConfig {
 	s.mu.RLock()
@@ -151,14 +196,7 @@ func (s *DashboardStorage) Get(key ContainerKey) *StoredConfig {
 
 // Set stores a configuration.
 func (s *DashboardStorage) Set(cfg *StoredConfig) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.updateAndSaveLocked(func(configs map[ContainerKey]*StoredConfig) {
-		stored := cloneStoredConfig(cfg)
-		reconcileStoredAppName(stored, stored.Key)
-		configs[stored.Key] = stored
-	})
+	return s.Replace(nil, cfg)
 }
 
 // Replace stores cfg and removes obsolete keys in the same persisted update.
@@ -167,13 +205,20 @@ func (s *DashboardStorage) Replace(obsolete []ContainerKey, cfg *StoredConfig) e
 	defer s.mu.Unlock()
 
 	return s.updateAndSaveLocked(func(configs map[ContainerKey]*StoredConfig) {
+		previous := configs[cfg.Key]
 		for _, key := range obsolete {
+			if previous == nil && configs[key] != nil && configs[key].AppName == cfg.AppName {
+				previous = configs[key]
+			}
 			if key != cfg.Key {
 				delete(configs, key)
 			}
 		}
 		stored := cloneStoredConfig(cfg)
 		reconcileStoredAppName(stored, stored.Key)
+		if stored.Pending && previous != nil && previous.AppName == stored.AppName {
+			stored.PreviousRoutes = previous.redirectEntries()
+		}
 		configs[stored.Key] = stored
 	})
 }
@@ -317,6 +362,7 @@ func (s *DashboardStorage) MarkApplied(key, revision string) error {
 	return s.updateAndSaveLocked(func(configs map[ContainerKey]*StoredConfig) {
 		cfg := configs[ContainerKey(key)]
 		cfg.Pending = false
+		cfg.PreviousRoutes = nil
 		cfg.LastError = ""
 	})
 }
@@ -333,6 +379,7 @@ func (s *DashboardStorage) MarkFailed(key, revision, message string) error {
 	}
 	return s.updateAndSaveLocked(func(configs map[ContainerKey]*StoredConfig) {
 		config := configs[ContainerKey(key)]
+		config.PreviousRoutes = config.redirectEntries()
 		config.LastError = message
 		if !config.Deleting {
 			config.Pending = true
@@ -348,6 +395,7 @@ func (s *DashboardStorage) MarkDeleting(keys []ContainerKey) error {
 	return s.updateAndSaveLocked(func(configs map[ContainerKey]*StoredConfig) {
 		for _, key := range keys {
 			if cfg, ok := configs[key]; ok {
+				cfg.PreviousRoutes = cfg.redirectEntries()
 				cfg.Deleting = true
 				cfg.Pending = false
 				cfg.LastError = ""
@@ -400,6 +448,11 @@ func (s *DashboardStorage) MigrateLegacy(oldKey, newKey string) (*docker.StoredC
 	migrated.Key = current
 	reconcileMigratedRuntimeConfig(migrated, old, current)
 	reconcileStoredAppName(migrated, current)
+	if migrated.AppName != cfg.AppName {
+		migrated.PreviousRoutes = nil
+	} else if migrated.Pending || migrated.LastError != "" {
+		migrated.PreviousRoutes = cfg.redirectEntries()
+	}
 	if err := s.updateAndSaveLocked(func(configs map[ContainerKey]*StoredConfig) {
 		delete(configs, old)
 		configs[current] = migrated
@@ -626,6 +679,7 @@ func cloneStoredConfig(cfg *StoredConfig) *StoredConfig {
 		return nil
 	}
 	copy := *cfg
+	copy.PreviousRoutes = slices.Clone(cfg.PreviousRoutes)
 	if cfg.Entries != nil {
 		copy.Entries = append([]StoredEntry(nil), cfg.Entries...)
 		for i := range copy.Entries {
@@ -648,6 +702,9 @@ func cloneStoredConfigs(configs map[ContainerKey]*StoredConfig) map[ContainerKey
 // updateAndSaveLocked applies a mutation transactionally. The caller must hold
 // s.mu for writing; failed persistence leaves both memory and disk unchanged.
 func (s *DashboardStorage) updateAndSaveLocked(update func(map[ContainerKey]*StoredConfig)) error {
+	if s.readOnly {
+		return errStorageReadOnly
+	}
 	previous := s.configs
 	s.configs = cloneStoredConfigs(previous)
 	update(s.configs)

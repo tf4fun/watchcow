@@ -26,11 +26,12 @@ import (
 
 // mockContainerLister implements ContainerLister for testing
 type mockContainerLister struct {
+	err        error
 	containers []docker.ContainerInfo
 }
 
 func (m *mockContainerLister) ListAllContainers(ctx context.Context) ([]docker.ContainerInfo, error) {
-	return m.containers, nil
+	return m.containers, m.err
 }
 
 // mockAppTrigger implements AppTrigger for testing
