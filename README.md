@@ -4,7 +4,7 @@ WatchCow 将 Docker 容器注册为飞牛 OS（fnOS）应用，让你从飞牛�
 
 [安装](#安装) · [快速开始](#使用方法) · [配置标签](#配置标签) · [开发与打包](#开发)
 
-![WatchCow 管理面板中的容器列表、端口映射、运行状态和添加配置按钮](README.assets/dashboard.png)
+![WatchCow 左侧可切换配置面板和运行日志，右侧显示容器列表、端口映射、运行状态和添加配置按钮](README.assets/dashboard.png)
 
 ## 安装
 
